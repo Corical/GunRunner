@@ -20,6 +20,10 @@ class ErrorCounter:
 		pass
 
 
+## A test that takes this long is listed at the end of the run.
+const SLOW_MS := 2000
+
+
 func _initialize() -> void:
 	var counter := ErrorCounter.new()
 	OS.add_logger(counter)
@@ -29,6 +33,7 @@ func _initialize() -> void:
 	files.sort()
 	var run := 0
 	var failed := 0
+	var slow: Array[String] = []
 	for file in files:
 		var script: GDScript = load("res://tests/" + file)
 		# load() returns a script object even when it failed to compile; can_instantiate() is false then.
@@ -46,7 +51,11 @@ func _initialize() -> void:
 			var instance: Object = script.new()
 			instance.current = test_name
 			var errors_before := counter.errors
+			var began := Time.get_ticks_msec()
 			instance.call(test_name)
+			var took := Time.get_ticks_msec() - began
+			if took >= SLOW_MS:
+				slow.append("%6d ms  %s::%s" % [took, file, test_name])
 			var raised := counter.errors - errors_before
 			if raised != int(instance.expected_errors):
 				instance.failures.append("%s: raised %d engine/script error(s), expected %d, last: %s" % [test_name, raised, instance.expected_errors, counter.last])
@@ -57,6 +66,11 @@ func _initialize() -> void:
 				failed += 1
 				for f in instance.failures:
 					print("FAIL %s::%s" % [file, f])
+	# Tests that took long: named so a slow run can be traced to its tests ("SLOWTEST" is easy to filter on).
+	slow.sort()
+	slow.reverse()
+	for line in slow.slice(0, 15):
+		print("SLOWTEST " + line)
 	print("tests run=%d failed=%d" % [run, failed])
 	if run == 0:
 		print("FAIL no tests found")

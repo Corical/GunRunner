@@ -19,21 +19,24 @@ func _init() -> void:
 		print("rules failed: ", rules.errors)
 		quit(1)
 		return
-	for mode in ["game", "file-only", "none"]:
+	for mode in ["game", "file-only", "none", "items"]:
 		_bench(rules, mode)
 	quit(0)
 
 
 ## mode "game" = what the game does today (INFO to a file AND print), "file-only" = file sink, "none" = WARN+.
+## "items" = "none" with the pit stop items that cost the most per step: three Volatile Mix (chains of blasts),
+## thorns, heal on a kill, a wave bonus. Compare it with "none".
 func _logger(mode: String) -> GLog:
 	var log := GLog.new()
-	log.min_level = GLog.Level.INFO if mode != "none" else GLog.Level.WARN
+	var quiet := mode == "none" or mode == "items"
+	log.min_level = GLog.Level.WARN if quiet else GLog.Level.INFO
 	var path := OS.get_user_data_dir().path_join("bench.log")
-	if mode != "none":
+	if not quiet:
 		log.add_sink(Sinks.File.new(path))
 	if mode == "game":
 		log.add_sink(Sinks.Stdout.new())
-	if mode == "none":
+	if quiet:
 		log.add_sink(Sinks.Memory.new())
 	return log
 
@@ -47,9 +50,16 @@ func _bench(rules, mode: String) -> void:
 		s.enemies.set_manual_interval(0.3)
 		s.player.set_weapon("minigun")
 		s.player.mods["extra_bullets"] = 2.0
+		if mode == "items":
+			s.player.mods["volatile"] = 0.36
+			s.player.mods["thorns"] = 6.0
+			s.player.mods["lifesteal"] = 0.12
+			s.player.mods["wave_add"] = 2.0
+			s.player.mods["graze_scrap"] = 2.0
 		s.player.hp = 1000000
 		s.player.max_hp = 1000000
 		var bot := Bot.new()
+		bot.collect_scrap = false  # steer as before the update, so the number compares; scrap then piles up on the road (its worst case)
 		var worst := 0
 		var sim_usec := 0
 		var started := Time.get_ticks_usec()
@@ -57,7 +67,9 @@ func _bench(rules, mode: String) -> void:
 		var enemies_seen := 0
 		for i in STEPS:
 			var inp := {"move": bot.decide(s)}
-			if not s.choices.is_empty():
+			if s.shop_open:
+				inp["pick"] = Sim.PICK_LEAVE  # buy nothing: the same game as before the Pit Stop update, plus scrap
+			elif not s.choices.is_empty():
 				inp["pick"] = 0
 			var t0 := Time.get_ticks_usec()
 			s.step(inp)
