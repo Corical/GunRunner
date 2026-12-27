@@ -13,6 +13,9 @@ extends RefCounted
 ##  11 thawed rewards picked up
 ##  12 enemies reaching the player hurt them and break the combo
 ##  13 boss trigger             14 distance grows          15 game over
+## Pit Stop update (27 Dec 2026): 2b regen; 11b scrap moves, then is banked; 12 also near misses and thorns;
+## 15 a second wind catches a killing blow. A dead boss owes a pit stop: after its loot card (and any level-up
+## cards) the sim waits in the shop, like a card, until a pick of PICK_LEAVE. No time passes in the shop.
 ## Consequences, each tested in test_sim.gd:
 ## - an enemy killed by a bullet in the step it reaches the player does NOT hurt the player (7 before 12);
 ## - a heal picked up in the step an enemy reaches the player is applied first (11 before 12);
@@ -31,8 +34,18 @@ const Upgrades = preload("res://scripts/sim/upgrades.gd")
 const Traps = preload("res://scripts/sim/traps.gd")
 const ExactMath = preload("res://scripts/sim/exact_math.gd")
 const Boss = preload("res://scripts/sim/boss.gd")
+const Drops = preload("res://scripts/sim/drops.gd")
 
 const STEP := 1.0 / 60.0
+## Pit stop picks (the step input "pick" while the shop is open): 0..shop_slots-1 buys that offer.
+const PICK_REROLL := 8
+const PICK_LEAVE := 9
+## The shop rolls from its own stream (seed xor this), so a reroll never changes what the road brings.
+const SHOP_SEED_SALT := 0x5C4A9E3D
+## The seed of the stream that the item rolls use (dodge, heal on a kill, volatile kills).
+const LUCK_SEED_SALT := 0x2B7E1516
+## "No enemy" where a serial is expected (serials start at 1).
+const NO_ENEMY := -1
 
 var tick := 0
 var distance := 0.0
@@ -52,8 +65,44 @@ var choice_kind := "level"
 var pending_loot := 0
 var events: Array[Dictionary] = []
 
+## The runner (characters.tsv id) this run is played with.
+var character := Rules.DEFAULT_CHARACTER
+## Scrap: the run's money. `scrap` is what the player holds. Kills put scrap_dropped on the road; of that
+## scrap_picked was driven over and scrap_missed left the road (dropped = picked + missed + on the road, always).
+## scrap_collected is everything banked this run (drops after salvage, boss pay, interest, near misses), so
+## scrap = the runner's starting scrap + scrap_collected - scrap_spent, always.
+var scrap := 0
+var scrap_start := 0
+var scrap_collected := 0
+var scrap_dropped := 0
+var scrap_picked := 0
+var scrap_missed := 0
+var scrap_spent := 0
+var scrap_peak := 0
+## The pit stop. While shop_open the game waits like a card: step() does nothing until its input carries
+## {"pick": n}: 0.. buys shop_offers[n], PICK_REROLL rolls new offers, PICK_LEAVE goes back on the road.
+## Each offer: {kind: "item"|"gun", id, base (price before growth and discount), price, sold}.
+var shop_open := false
+var shop_pending := 0   ## pit stops owed (a boss died); opened when no card is waiting
+var shop_visits := 0    ## pit stops opened so far; the open one is number shop_visits
+var shop_offers: Array[Dictionary] = []
+var shop_rerolls := 0       ## rerolls at this stop, free ones included
+var shop_paid_rerolls := 0  ## of those, the ones paid for (each makes the next dearer)
+var shop_free_rerolls := 0  ## free rerolls left at this stop
+var shop_interest := 0      ## scrap the interest stat paid when this stop opened
+var shop_healed := 0        ## HP this stop gave back when it opened
+## Run counters for the end screen and the saved profile (run_summary).
+var bosses_beaten := 0
+var items_bought := 0
+var evolutions := 0
+var towers_deployed := 0
+var near_misses := 0
+var best_gun_level := 1
+
 var rules: Rules
 var rng: Rng
+var shop_rng: Rng
+var luck_rng: Rng  ## dodge, heal on a kill, volatile kills: the rolls that items add
 var player: Player
 var bullets: Bullets
 var enemies: Enemies
@@ -61,17 +110,23 @@ var towers: Towers
 var upgrades: Upgrades
 var traps: Traps
 var boss: Boss
+var drops: Drops
 
 var _log: GLog
 var _emit: Callable
 var _damage: Callable
+var _scrap_carry := 0.0  ## fraction of a scrap owed by the salvage stat
+var _xp_carry := 0.0     ## fraction of an xp point owed by the xp stat
 
 
-func _init(game_rules: Rules, seed_value: int, logger: GLog) -> void:
+## config: {"character": characters.tsv id}; missing or unknown = the default runner.
+func _init(game_rules: Rules, seed_value: int, logger: GLog, config := {}) -> void:
 	assert(game_rules.ok(), "sim given rules with errors")
 	rules = game_rules
 	_log = logger
 	rng = Rng.new(seed_value)
+	shop_rng = Rng.new(seed_value ^ SHOP_SEED_SALT)
+	luck_rng = Rng.new(seed_value ^ LUCK_SEED_SALT)
 	player = Player.new(rules, logger)
 	bullets = Bullets.new(rules, logger)
 	enemies = Enemies.new(rules, rng, logger)
@@ -79,9 +134,32 @@ func _init(game_rules: Rules, seed_value: int, logger: GLog) -> void:
 	upgrades = Upgrades.new(rules, rng, logger)
 	traps = Traps.new(rules, rng, logger)
 	boss = Boss.new(rules, logger)
+	drops = Drops.new(rules, logger)
 	_emit = _push_event
 	_damage = damage_enemy
-	_log.info("sim", "start", {"seed": seed_value})
+	_set_runner(String(config.get("character", Rules.DEFAULT_CHARACTER)))
+	_log.info("sim", "start", {"seed": seed_value, "runner": character})
+
+
+## The runner bends the run from its first step: a starting gun, starting scrap and lasting stat changes.
+func _set_runner(id: String) -> void:
+	if not rules.character_by_id.has(id):
+		_log.error("sim", "unknown_runner", {"runner": id, "used": Rules.DEFAULT_CHARACTER})
+		id = Rules.DEFAULT_CHARACTER
+	character = id
+	var row: Dictionary = rules.character_by_id[id]
+	if row["start_gun"] != Rules.DEFAULT_WEAPON:
+		player.set_weapon(row["start_gun"])
+	for pair in Rules.stat_pairs(row):
+		player.add_stat(pair[0], pair[1])
+	scrap_start = int(row["scrap"])
+	scrap = scrap_start
+	scrap_peak = scrap
+
+
+## True while the game waits for a pick: a card is open, or the pit stop is.
+func waiting() -> bool:
+	return not choices.is_empty() or shop_open
 
 
 ## input: {"move": float in [-1, 1]} for keys/bot, or {"target_x": float} while dragging (wins over move).
@@ -112,7 +190,18 @@ func step(input: Dictionary) -> void:
 		if pending_levels > 0:
 			pending_levels -= 1
 			_offer_perks()
+			if choices.is_empty() and shop_pending > 0:
+				_open_shop()  # every perk is maxed, so no card came up: straight to the pit stop
 			return
+	if shop_open:
+		_shop_input(input)
+		if shop_open:
+			return  # still in the pit stop; no time passes
+	elif shop_pending > 0:
+		# The last card was just picked (above): the pit stop the boss owes opens in this same step, so there
+		# is never a step that does nothing but open it (a recorded pick could not tell it from a waiting one).
+		_open_shop()
+		return
 	tick += 1
 	_log.tick = tick
 	var dt := STEP
@@ -120,6 +209,8 @@ func step(input: Dictionary) -> void:
 	player.prev_x = player.x
 	player.move(_axis(input.get("move", 0.0)), _target(input.get("target_x", NAN)), dt)
 	player.update_timers(dt)
+	_regen(dt)
+	var bonus := damage_bonus()
 	for slot in player.guns.size():
 		if not player.try_fire(slot):
 			continue
@@ -128,18 +219,19 @@ func step(input: Dictionary) -> void:
 			w = w.duplicate()
 			w["chain_arcs"] = int(w["chain_arcs"]) + int(rules.t("chain_arcs_per_level")) * (player.guns[slot].level - 1)
 		var mx := player.x + gun_offset(slot)
-		var fired := bullets.fire(mx, player.z + rules.t("muzzle_z_offset"), w, player.shot_damage(slot), player.mods)
+		var fired := bullets.fire(mx, player.z + rules.t("muzzle_z_offset"), w, player.shot_damage(slot, bonus), player.mods)
 		if fired > 0:
 			_push_event(Events.Kind.FIRED, {"weapon": w["id"], "x": mx, "z": player.z, "bullets": fired, "slot": slot})
 		if fired < int(w["bullet_count"]):
 			_push_event(Events.Kind.POOL_EXHAUSTED, {"pool": "bullet", "wanted": w["bullet_count"]})
 	bullets.update(dt)
+	enemies.wave_add = int(player.mods["wave_add"])
 	enemies.update(dt, distance, _damage, _emit)
 	_healers(dt)
 	towers.update(dt, enemies.pool, _emit)
 	_bullets_vs_enemies()
 	for b in bullets.detonations:
-		_splash(b, b.x, b.z, null)  # grenade/rocket reached the end of its range: it explodes there
+		_splash(b, b.x, b.z, NO_ENEMY)  # grenade/rocket reached the end of its range: it explodes there
 	if boss.active:
 		_boss_step(dt)
 	if not first_weapon_given and not boss.active and tick * STEP >= rules.t("first_weapon_seconds") and _drop_lane_clear():
@@ -157,13 +249,86 @@ func step(input: Dictionary) -> void:
 	_bullets_vs_traps()
 	_trap_contact()
 	_pickups()
+	scrap_missed += drops.update(dt, player.x, player.z, 1.0 + player.mods["pickup_mult"])
+	_collect_scrap()
 	_enemies_vs_player()
 	if not boss.active and distance >= (boss.wave + 1) * rules.t("boss_interval"):
 		_start_boss()
 	distance += dt * rules.t("game_speed")
 	_check_level_up()
 	if not player.alive():
-		_game_over()
+		if player.revives_left() > 0:
+			player.revive(rules.t("revive_seconds"))
+			_log.info("player", "revived", {"hp": player.hp, "left": player.revives_left()})
+			_push_event(Events.Kind.REVIVED, {"x": player.x, "z": player.z, "hp": player.hp})
+		else:
+			_game_over()
+	if shop_pending > 0 and choices.is_empty() and not over:
+		_open_shop()  # the boss died this step and left no card to pick first
+
+
+## Damage multiplier the sim decides each step, on top of the player's own: Road Rage (per 10 combo) and the
+## Miser's Ledger (per 100 scrap held), each counted up to its cap. 1.0 without those stats.
+func damage_bonus() -> float:
+	var b := 1.0
+	if player.mods["combo_damage"] != 0.0:
+		b += player.mods["combo_damage"] * minf(combo, rules.t("combo_damage_cap")) / 10.0
+	if player.mods["scrap_damage"] != 0.0:
+		b += player.mods["scrap_damage"] * minf(scrap, rules.t("scrap_damage_cap")) / 100.0
+	return maxf(Player.MIN_FACTOR, b)
+
+
+## The regen stat: so many HP a minute while hurt. The fraction is kept between steps and is not built up at
+## full health (a full bar banks nothing).
+func _regen(dt: float) -> void:
+	if player.mods["regen"] <= 0.0 or player.hp >= player.max_hp or player.hp <= 0:
+		return
+	player.regen_carry += player.mods["regen"] * dt / 60.0
+	if player.regen_carry >= 1.0:
+		player.regen_carry -= 1.0
+		_heal_player(1, "regen")
+
+
+func _heal_player(amount: int, source: String) -> int:
+	var before := player.hp
+	player.heal(amount)
+	var healed := player.hp - before
+	if healed > 0:
+		_push_event(Events.Kind.PLAYER_HEALED, {"amount": healed, "source": source, "hp": player.hp})
+	return healed
+
+
+## Puts scrap in the pocket (from any source) and keeps the run's totals.
+func _bank(amount: int) -> void:
+	if amount <= 0:
+		return
+	scrap += amount
+	scrap_collected += amount
+	scrap_peak = maxi(scrap_peak, scrap)
+
+
+## Scrap the player is over is banked: one event a step, however many drops. Salvage adds its share, with the
+## fraction carried so +15% is worth 15% over time, not nothing on a drop of 1.
+func _collect_scrap() -> void:
+	if drops.active_count() == 0:
+		return
+	var reach: float = 1.0 + player.mods["pickup_mult"]
+	var dx := rules.t("scrap_dx") * reach
+	var dz := rules.t("scrap_dz") * reach
+	var got := 0
+	for d in drops.pool:
+		if not d.active or absf(d.x - player.x) >= dx or absf(d.z - player.z) >= dz:
+			continue
+		drops.take(d)
+		got += d.value
+	if got == 0:
+		return
+	scrap_picked += got
+	var total := got * maxf(0.0, 1.0 + player.mods["salvage_mult"]) + _scrap_carry
+	var banked := int(floor(total + 1e-9))
+	_scrap_carry = total - banked
+	_bank(banked)
+	_push_event(Events.Kind.SCRAP_COLLECTED, {"x": player.x, "z": player.z, "amount": banked, "total": scrap})
 
 
 ## The only way an enemy loses health. Applies scoring on a kill. Returns true if the enemy died.
@@ -189,36 +354,92 @@ func damage_enemy(e: Enemies.Enemy, amount: int, source: String, weapon := "") -
 	var gain: int = base_score * maxi(1, combo)
 	score += gain
 	kills += 1
-	xp += base_score
+	if player.mods["xp_mult"] != 0.0:
+		var owed := base_score * maxf(0.0, 1.0 + player.mods["xp_mult"]) + _xp_carry
+		var whole := int(floor(owed + 1e-9))
+		_xp_carry = owed - whole
+		xp += whole
+	else:
+		xp += base_score
 	combo += 1
 	_log.debug("score", "kill", {"enemy": e.type_id, "source": source, "gain": gain, "combo": combo})
 	_push_event(Events.Kind.ENEMY_KILLED, {
 		"serial": e.serial, "enemy": e.type_id, "x": e.x, "z": e.z, "amount": amount, "source": source,
 		"weapon": weapon, "score_gain": gain, "combo": combo,
 	})
+	# Where and how big it was, read now: a splitter's runners may reuse this pool slot a line further down.
+	var kx := e.x
+	var kz := e.z
+	var kmax := e.max_hp
+	var worth := ceili(base_score * rules.t("scrap_per_score") - 1e-9)
+	if worth > 0:
+		drops.spawn(kx, kz, worth)
+		scrap_dropped += worth
 	match e.row["behaviour"]:
 		"splitter":
 			var n := enemies.summon("basic", int(rules.t("split_count")), e.x, e.z, rules.t("split_spacing"), distance, _emit)
-			_push_event(Events.Kind.ENEMY_SPLIT, {"x": e.x, "z": e.z, "count": n})
+			_push_event(Events.Kind.ENEMY_SPLIT, {"x": kx, "z": kz, "count": n})
 		"bomber":
 			_bomber_blast(e, false)
+	# Item rolls have a stream of their own (luck_rng): buying one never changes which enemies and drops the
+	# road sends next, so two builds on one seed meet the same road until their kills differ.
+	if player.mods["lifesteal"] > 0.0 and player.hp < player.max_hp and player.hp > 0 and luck_rng.next_float() < player.mods["lifesteal"]:
+		_heal_player(1, "lifesteal")
+	if player.mods["volatile"] > 0.0 and luck_rng.next_float() < player.mods["volatile"]:
+		_volatile_blast(kx, kz, kmax)
 	return true
+
+
+## Volatile Mix: the dead enemy goes off. Everything within volatile_radius takes volatile_share of its full
+## hp (rounded up), nearest first. A kill made here can go off too; every blast removes an enemy first, so a
+## chain always ends. The player is never hurt by it.
+func _volatile_blast(x: float, z: float, dead_max_hp: int) -> void:
+	var r := rules.t("volatile_radius")
+	var dmg := maxi(1, ceili(dead_max_hp * rules.t("volatile_share") - 1e-9))
+	_push_event(Events.Kind.EXPLOSION, {"x": x, "z": z, "radius": r, "weapon": "volatile", "impact": true})
+	var near: Array = []
+	for o in enemies.pool:
+		if o.active and Collision.dist_sq(x, z, o.x, o.z) < r * r:
+			near.append([Collision.dist_sq(x, z, o.x, o.z), o.serial, o])
+	near.sort_custom(_nearer)
+	for n in near:
+		if n[2].serial == n[1]:  # else a death in this blast put a new enemy in the slot: it was not in the blast
+			damage_enemy(n[2], dmg, "volatile", "volatile")
+
+
+## Spiked Vest: an enemy touched the player, so every enemy within thorns_radius of them takes the thorns stat.
+func _thorns() -> void:
+	var r := rules.t("thorns_radius")
+	var near: Array = []
+	for o in enemies.pool:
+		if o.active and Collision.dist_sq(player.x, player.z, o.x, o.z) < r * r:
+			near.append([Collision.dist_sq(player.x, player.z, o.x, o.z), o.serial, o])
+	near.sort_custom(_nearer)
+	for n in near:
+		if n[2].serial == n[1]:
+			damage_enemy(n[2], int(player.mods["thorns"]), "thorns", "thorns")
 
 
 ## A bomber goes off: every enemy inside bomber_blast_radius takes bomber_enemy_damage (bombers set each other off);
 ## near_player: it blew up at you (fuse), so you take bomber_blast_damage if you are inside the blast too.
-func _bomber_blast(e: Enemies.Enemy, near_player: bool) -> void:
+## Returns true when the blast hurt the player (false: out of reach, dodged, or protected).
+func _bomber_blast(e: Enemies.Enemy, near_player: bool) -> bool:
 	var r := rules.t("bomber_blast_radius")
-	_push_event(Events.Kind.EXPLOSION, {"x": e.x, "z": e.z, "radius": r, "weapon": "bomber", "impact": true})
-	if near_player and Collision.dist_sq(e.x, e.z, player.x, player.z) < r * r:
-		_hurt_player(enemies.hit_damage(int(rules.t("bomber_blast_damage")), distance), "enemy", "bomber", e.x)
+	var bx := e.x
+	var bz := e.z
+	_push_event(Events.Kind.EXPLOSION, {"x": bx, "z": bz, "radius": r, "weapon": "bomber", "impact": true})
+	var hurt := false
+	if near_player and Collision.dist_sq(bx, bz, player.x, player.z) < r * r:
+		hurt = _hurt_player(enemies.hit_damage(int(rules.t("bomber_blast_damage")), distance), "enemy", "bomber", bx)
 	var near: Array = []
 	for o in enemies.pool:
-		if o.active and o != e and Collision.dist_sq(e.x, e.z, o.x, o.z) < r * r:
-			near.append([Collision.dist_sq(e.x, e.z, o.x, o.z), o.serial, o])
+		if o.active and o != e and Collision.dist_sq(bx, bz, o.x, o.z) < r * r:
+			near.append([Collision.dist_sq(bx, bz, o.x, o.z), o.serial, o])
 	near.sort_custom(_nearer)
 	for n in near:
-		damage_enemy(n[2], int(rules.t("bomber_enemy_damage")), "splash", "bomber")
+		if n[2].serial == n[1]:
+			damage_enemy(n[2], int(rules.t("bomber_enemy_damage")), "splash", "bomber")
+	return hurt
 
 
 ## Healers heal every enemy within healer_radius by healer_amount every healer_every seconds.
@@ -348,16 +569,22 @@ func _take_loot(id: String) -> void:
 		"curse":
 			for g in player.guns.duplicate():
 				if g.level < int(rules.t("gun_max_level")):
-					var c := player.add_gun(g.id)
-					c.merge({"x": player.x, "z": player.z})
-					_push_event(Events.Kind.GUN_CHANGED, c)
+					_gun_changed(player.add_gun(g.id))
 			player.max_hp = maxi(1, player.max_hp - int(rules.t("curse_max_hp")))
 			player.hp = mini(player.hp, player.max_hp)
 	if not change.is_empty():
-		change.merge({"x": player.x, "z": player.z})
-		_push_event(Events.Kind.GUN_CHANGED, change)
+		_gun_changed(change)
 	_log.info("loot", "taken", {"loot": id})
 	_push_event(Events.Kind.LOOT_TAKEN, {"loot": id, "x": player.x, "z": player.z})
+
+
+## Every gun change goes through here: the event, and the run's counters (best gun level, evolutions).
+func _gun_changed(change: Dictionary) -> void:
+	change.merge({"x": player.x, "z": player.z})
+	best_gun_level = maxi(best_gun_level, int(change["level"]))
+	if change["action"] == "evolved":
+		evolutions += 1
+	_push_event(Events.Kind.GUN_CHANGED, change)
 
 
 ## What a choice card says: {name, desc, footer}. Perk ids for level-ups; loot ids for boss loot.
@@ -374,9 +601,12 @@ func choice_card(id: String) -> Dictionary:
 			for g in player.guns:
 				if g.id == arg:
 					lv = g.level
-			return {"name": "%s LV %d" % [rules.weapons[arg]["name"], lv + 1], "desc": "+25%% damage%s" % _evolve_hint(arg, lv + 1), "footer": "BOSS LOOT"}
+			return {"name": "%s LV %d" % [rules.weapons[arg]["name"], lv + 1], "desc": _level_text(arg, lv + 1), "footer": "BOSS LOOT"}
 		"gun":
-			return {"name": "NEW: " + String(rules.weapons[arg]["name"]), "desc": "Carry it alongside your guns", "footer": "BOSS LOOT"}
+			var says := "Carry it alongside your guns"
+			if player.guns.size() >= player.gun_slots():
+				says = "Replaces your %s" % rules.weapons[player.guns[player.weakest_gun()].id]["name"]
+			return {"name": "NEW: " + String(rules.weapons[arg]["name"]), "desc": says, "footer": "BOSS LOOT"}
 		"perk":
 			var row := _perk_row(arg)
 			return {"name": "DOUBLE " + String(row["name"]), "desc": "%s, twice" % row["desc"], "footer": "BOSS LOOT"}
@@ -391,6 +621,11 @@ func choice_card(id: String) -> Dictionary:
 		if not evo.is_empty() and evo["perk"] == id:
 			footer += "  -  EVOLVES %s AT LV %d" % [String(rules.weapons[g.id]["name"]).to_upper(), int(rules.t("gun_max_level"))]
 	return {"name": row.get("name", id), "desc": row.get("desc", ""), "footer": footer}
+
+
+## What one more level of a gun gives, from tuning (the card said +25% while the number was 15%).
+func _level_text(gun: String, new_level: int) -> String:
+	return "+%d%% damage%s" % [int(round(rules.t("gun_level_damage") * 100.0)), _evolve_hint(gun, new_level)]
 
 
 func _evolve_hint(gun: String, new_level: int) -> String:
@@ -472,26 +707,36 @@ func _bullets_vs_enemies() -> void:
 			if not e.active:
 				continue  # killed by this bullet's own splash a moment ago
 			b.hit[e.serial] = true
+			# Read before the hit: if it dies as a splitter, one of its runners may take over this pool slot.
 			var hx := e.x
 			var hz := e.z
-			var dmg := effective_damage(b.damage, b.weapon_id, e.type_id)
-			if player.crit_chance() > 0.0 and rng.next_float() < player.crit_chance():
-				dmg *= 2
-				_push_event(Events.Kind.CRIT, {"x": e.x, "z": e.z, "amount": dmg, "enemy": e.type_id})
+			var hit_serial := e.serial
+			var dmg := _crit(effective_damage(b.damage, b.weapon_id, e.type_id), e.x, e.z, e.type_id)
 			damage_enemy(e, dmg, "bullet", b.weapon_id)
 			if b.chain_arcs > 0:
-				_chain(b, e, hx, hz)
+				_chain(b, hit_serial, hx, hz)
 			if b.splash_radius > 0.0:
-				_splash(b, hx, hz, e)
+				_splash(b, hx, hz, hit_serial)
 			if bullets.spend(b):
 				break
+
+
+## One bullet hit, enemy or boss: rolls the crit chance and returns the damage to deal. The only place a crit
+## is decided. It draws from the road's stream only when there is a crit chance.
+func _crit(dmg: int, x: float, z: float, target: String) -> int:
+	var chance := player.crit_chance()
+	if chance <= 0.0 or rng.next_float() >= chance:
+		return dmg
+	var out := dmg * 2 if player.mods["crit_mult_add"] == 0.0 else int(round(dmg * (2.0 + player.mods["crit_mult_add"])))
+	_push_event(Events.Kind.CRIT, {"x": x, "z": z, "amount": out, "enemy": target})
+	return out
 
 
 ## Lightning: from the enemy just hit, arc to the nearest enemy not yet struck within chain_range, up to
 ## b.chain_arcs times. Jump n does max(chain_min, 1 - chain_falloff x n) of the shot's damage (16 Oct, Corne:
 ## 100% -> 60% -> 20%). first: the enemy hit directly (it may already be dead); hx/hz: where it was.
-func _chain(b: Bullets.Bullet, first: Enemies.Enemy, hx: float, hz: float) -> void:
-	var struck := {first.serial: true}
+func _chain(b: Bullets.Bullet, first_serial: int, hx: float, hz: float) -> void:
+	var struck := {first_serial: true}
 	var fx := hx
 	var fz := hz
 	var r2 := rules.t("chain_range") * rules.t("chain_range")
@@ -519,14 +764,14 @@ func _chain(b: Bullets.Bullet, first: Enemies.Enemy, hx: float, hz: float) -> vo
 ## Splash centred on the enemy that was hit: up to splash_max_victims others, half damage (min 1),
 ## weapon-vs-enemy table applied (plan D4; Babylon ignored it for splash).
 ## centre: the enemy that was hit directly (excluded, it already took the full hit); null for a detonation.
-func _splash(b: Bullets.Bullet, cx: float, cz: float, centre: Enemies.Enemy) -> void:
-	_push_event(Events.Kind.EXPLOSION, {"x": cx, "z": cz, "radius": b.splash_radius, "weapon": b.weapon_id, "impact": centre != null})
+func _splash(b: Bullets.Bullet, cx: float, cz: float, centre_serial: int) -> void:
+	_push_event(Events.Kind.EXPLOSION, {"x": cx, "z": cz, "radius": b.splash_radius, "weapon": b.weapon_id, "impact": centre_serial != NO_ENEMY})
 	var r2 := b.splash_radius * b.splash_radius
 	var base := maxi(1, b.damage / 2)
 	# Nearest victims first (Fable review #3: pool-slot order picked who got splashed).
 	var near: Array = []
 	for other in enemies.pool:
-		if not other.active or other == centre:
+		if not other.active or other.serial == centre_serial:
 			continue
 		var d2 := Collision.dist_sq(cx, cz, other.x, other.z)
 		if d2 < r2:
@@ -535,6 +780,8 @@ func _splash(b: Bullets.Bullet, cx: float, cz: float, centre: Enemies.Enemy) -> 
 	var cap := int(rules.t("splash_max_victims"))
 	for i in mini(cap, near.size()):
 		var other: Enemies.Enemy = near[i][2]
+		if other.serial != near[i][1]:
+			continue  # an earlier victim's death put a new enemy in this pool slot: it was not in the blast
 		damage_enemy(other, effective_damage(base, b.weapon_id, other.type_id), "splash", b.weapon_id)
 
 
@@ -556,8 +803,9 @@ func _boss_step(dt: float) -> void:
 		if not Collision.swept_hit(b.prev_x, b.prev_z, b.x, b.z, boss.prev_x, boss.prev_z, boss.x, boss.z, reach):
 			continue
 		b.hit[boss.serial] = true
-		var defeated := boss.take_damage(b.damage)
-		_push_event(Events.Kind.BOSS_HIT, {"x": b.x, "z": b.z, "amount": b.damage, "hp": boss.hp, "max_hp": boss.max_hp})
+		var dealt := _crit(b.damage, b.x, b.z, boss.row["id"])
+		var defeated := boss.take_damage(dealt)
+		_push_event(Events.Kind.BOSS_HIT, {"x": b.x, "z": b.z, "amount": dealt, "hp": boss.hp, "max_hp": boss.max_hp})
 		bullets.spend(b)
 		if defeated:
 			_boss_defeated()
@@ -565,8 +813,8 @@ func _boss_step(dt: float) -> void:
 	match boss.contact(player.x, player.z):
 		1:
 			var hit: int = boss.row["contact_damage"]
-			_hurt_player(hit, "boss", boss.row["id"], boss.x)
-			_push_event(Events.Kind.BOSS_CONTACT, {"damage": hit})
+			if _hurt_player(hit, "boss", boss.row["id"], boss.x):
+				_push_event(Events.Kind.BOSS_CONTACT, {"damage": hit})  # a dodged touch shows no hit
 			boss.push_back()
 		2:
 			boss.wrap_around()
@@ -619,7 +867,7 @@ func start_boss_now(id: String) -> bool:
 
 func _start_boss() -> void:
 	boss.activate(boss.wave + 1, enemies.growth(distance))
-	_log.info("player", "power", {"wave": boss.wave, "distance": snappedf(distance, 0.1), "dps": snappedf(player.dps(), 0.01),
+	_log.info("player", "power", {"wave": boss.wave, "distance": snappedf(distance, 0.1), "dps": snappedf(player.dps(damage_bonus()), 0.01),
 		"enemy_hp": enemies.hp_at(1, distance), "boss_hp": boss.hp})
 	enemies.pause_spawning()
 	_push_event(Events.Kind.BOSS_STARTED, {"wave": boss.wave, "hp": boss.hp, "boss": boss.row["id"], "name": boss.row["name"]})
@@ -631,6 +879,12 @@ func _boss_defeated() -> void:
 	enemies.resume_spawning(distance)
 	_log.info("boss", "defeated", {"wave": boss.wave, "score_gain": gain, "distance": distance})
 	_push_event(Events.Kind.BOSS_DEFEATED, {"wave": boss.wave, "x": boss.x, "z": boss.z, "score_gain": gain})
+	bosses_beaten += 1
+	var pay := int(rules.t("boss_scrap_base")) + int(rules.t("boss_scrap_per_wave")) * boss.wave
+	if pay > 0:
+		_bank(pay)
+		_push_event(Events.Kind.SCRAP_COLLECTED, {"x": boss.x, "z": boss.z, "amount": pay, "total": scrap})
+	shop_pending += 1  # opened when no card is waiting (step)
 	if choices.is_empty():  # the boss's reward: pick one of three (was one random drop)
 		_offer_loot()
 	else:
@@ -724,11 +978,9 @@ func _pickups() -> void:
 func _apply_reward(u: Upgrades.Upgrade) -> void:
 	match u.kind:
 		"weapon":
-			var change := player.add_gun(u.reward_id)
-			change.merge({"x": player.x, "z": player.z})
-			_push_event(Events.Kind.GUN_CHANGED, change)
+			_gun_changed(player.add_gun(u.reward_id))
 		"tower":
-			towers.deploy(u.reward_id, player.x, _emit, 1.0 + player.mods["tower_duration_mult"])
+			_deploy_tower(u.reward_id, player.x)
 		"heal":
 			player.heal(int(rules.t("heal_amount")))
 		"armor":
@@ -743,36 +995,433 @@ func _apply_reward(u: Upgrades.Upgrade) -> void:
 			_log.error("upgrades", "unknown_kind", {"reward_kind": u.kind, "reward": u.reward_id})
 
 
+## A tower for the player (a pickup, or the free one after a boss), with their tower-time stat.
+func _deploy_tower(id: String, x: float) -> void:
+	if towers.deploy(id, x, _emit, maxf(Player.MIN_FACTOR, 1.0 + player.mods["tower_duration_mult"])):
+		towers_deployed += 1
+
+
 func _enemies_vs_player() -> void:
 	var reach_z := player.z + rules.t("enemy_hit_player_radius")
 	var hits := 0
+	var touched := 0
 	var fuse := rules.t("bomber_fuse")
+	var near_w := rules.t("near_miss_width")
 	for e in enemies.pool:
 		if e.active and e.row["behaviour"] == "bomber" and Collision.dist_sq(e.x, e.z, player.x, player.z) < fuse * fuse:
 			e.active = false  # it blows up beside you: step out of the blast
-			hits += 1
-			_bomber_blast(e, true)
+			if _bomber_blast(e, true):
+				hits += 1  # a blast that was dodged, or that missed, keeps the combo
 			continue
 		if not e.active or e.z > reach_z + e.radius:  # same reach + body as sideways (it was the bare reach)
 			continue
-		if absf(e.x - player.x) >= rules.t("enemy_hit_player_radius") + e.radius:
+		if e.z < player.z - rules.t("enemy_hit_player_radius") - e.radius:
+			continue  # it has passed: an enemy behind the player cannot touch them any more
+		var beside: float = absf(e.x - player.x) - (rules.t("enemy_hit_player_radius") + e.radius)
+		if beside >= 0.0:
+			# It is not touching. The step it crosses the player's line it either was a near miss or was not:
+			# z only falls, so each enemy crosses once.
+			if beside < near_w and e.prev_z >= player.z and e.z < player.z:
+				_near_miss(e)
 			continue
 		e.active = false
-		hits += 1
-		_hurt_player(enemies.hit_damage(1, distance), "enemy", e.type_id, e.x)
+		touched += 1
+		if _hurt_player(enemies.hit_damage(1, distance), "enemy", e.type_id, e.x):
+			hits += 1  # a dodged touch keeps the combo
 	if hits > 0 and combo > 0:
 		_push_event(Events.Kind.COMBO_BROKEN, {"combo": combo})
 	if hits > 0:
 		combo = 0
+	if touched > 0 and player.mods["thorns"] > 0.0:
+		_thorns()
+
+
+## An enemy passed close beside the player without touching: score (times the combo, like a kill), and scrap
+## with the graze stat.
+func _near_miss(e: Enemies.Enemy) -> void:
+	near_misses += 1
+	var gain := int(rules.t("near_miss_score")) * maxi(1, combo)
+	score += gain
+	var banked := maxi(0, int(player.mods["graze_scrap"]))
+	_bank(banked)
+	_push_event(Events.Kind.NEAR_MISS, {"x": e.x, "z": e.z, "enemy": e.type_id, "score_gain": gain, "scrap": banked})
 
 
 ## by: the enemy type ("boss" for the boss); by_x: where it hit from; player_x: where the player stood.
-func _hurt_player(amount: int, source: String, by: String, by_x: float) -> void:
+## Returns false when nothing landed: the second wind's protection is running, or the hit was dodged.
+func _hurt_player(amount: int, source: String, by: String, by_x: float) -> bool:
+	if player.invuln_timer > 0.0:
+		return false
+	var dodge := minf(player.mods["dodge"], rules.t("dodge_max"))
+	if dodge > 0.0 and luck_rng.next_float() < dodge:
+		_push_event(Events.Kind.DODGED, {"x": player.x, "z": player.z, "by": by})
+		return false
 	var r := player.take_damage(amount)
 	var fields := {"amount": amount, "absorbed": r["absorbed"], "hp": player.hp, "armor": player.armor, "source": source,
 		"by": by, "by_x": by_x, "player_x": player.x, "weapon": player.weapon_id, "distance": distance}
 	_log.info("player", "hurt", fields)
 	_push_event(Events.Kind.PLAYER_HURT, fields.duplicate())
+	return true
+
+
+## ---- The pit stop ------------------------------------------------------------------------------------
+
+## Opens the stop the last boss owes: interest on the scrap held, the stop's heal, then fresh offers.
+func _open_shop() -> void:
+	shop_pending -= 1
+	shop_visits += 1
+	shop_open = true
+	shop_rerolls = 0
+	shop_paid_rerolls = 0
+	shop_free_rerolls = maxi(0, int(player.mods["reroll_free"]))
+	var interest := 0
+	if player.mods["interest"] > 0.0:
+		interest = mini(int(rules.t("interest_max")), int(floor(scrap * player.mods["interest"] + 1e-9)))
+		_bank(interest)
+	var healed := 0
+	if player.mods["heal_on_stop"] > 0.0:
+		healed = _heal_player(int(player.mods["heal_on_stop"]), "stop")
+	shop_interest = interest
+	shop_healed = healed
+	_roll_offers()
+	_log.info("shop", "opened", {"stop": shop_visits, "scrap": scrap, "interest": interest, "healed": healed, "offers": _offer_ids()})
+	_push_event(Events.Kind.SHOP_OPENED, {"wave": shop_visits, "scrap": scrap, "interest": interest, "healed": healed})
+
+
+func _shop_input(input: Dictionary) -> void:
+	var pick = input.get("pick", null)
+	if typeof(pick) != TYPE_INT and typeof(pick) != TYPE_FLOAT:
+		return  # waiting for the player; no time passes
+	if typeof(pick) == TYPE_FLOAT and (is_nan(pick) or is_inf(pick)):
+		return
+	var i := int(pick)
+	if i == PICK_LEAVE:
+		_close_shop()
+	elif i == PICK_REROLL:
+		_reroll()
+	elif i >= 0 and i < shop_offers.size():
+		_buy(i)
+	else:
+		_log.warn("shop", "bad_pick", {"pick": i, "offers": shop_offers.size()})
+
+
+## Back on the road. The free towers of the Engineer and the Service Contract go up here, one kind after the
+## other in towers.tsv order (no roll), so they are standing when the next enemies arrive.
+func _close_shop() -> void:
+	shop_open = false
+	shop_offers.clear()
+	var free := maxi(0, int(player.mods["tower_per_boss"]))
+	var ids: Array = rules.towers.keys()
+	var half: float = rules.t("road_width") / 2.0 - rules.t("player_road_margin")
+	for k in free:
+		var id: String = ids[(shop_visits - 1 + k) % ids.size()]
+		# The whole row is moved onto the road, not each tower clamped: at the edge two would share one spot.
+		var gap := minf(FREE_TOWER_SPACING, 2.0 * half / maxf(1.0, free - 1.0))
+		var span := gap * (free - 1)
+		var centre := clampf(player.x, -half + span / 2.0, half - span / 2.0)
+		_deploy_tower(id, centre + (k - (free - 1) / 2.0) * gap)
+	_log.info("shop", "closed", {"stop": shop_visits, "scrap": scrap, "items": player.items})
+	_push_event(Events.Kind.SHOP_CLOSED, {"wave": shop_visits, "scrap": scrap})
+
+
+## Metres between two free towers placed at one stop.
+const FREE_TOWER_SPACING := 3.0
+
+
+## What the next reroll costs: nothing while a free one is left, else dearer with every paid one at this stop.
+func reroll_cost() -> int:
+	if shop_free_rerolls > 0:
+		return 0
+	return maxi(1, ceili((rules.t("shop_reroll_base") + rules.t("shop_reroll_step") * shop_paid_rerolls) * _price_growth() - 1e-9))
+
+
+func can_reroll() -> bool:
+	return shop_open and scrap >= reroll_cost()
+
+
+func _reroll() -> void:
+	if not can_reroll():
+		return
+	var cost := reroll_cost()
+	if shop_free_rerolls > 0:
+		shop_free_rerolls -= 1
+	else:
+		shop_paid_rerolls += 1
+	_spend(cost)
+	shop_rerolls += 1
+	_roll_offers()
+	_log.info("shop", "rerolled", {"stop": shop_visits, "cost": cost, "offers": _offer_ids()})
+	_push_event(Events.Kind.SHOP_REROLLED, {"cost": cost, "rerolls": shop_rerolls})
+
+
+func _spend(amount: int) -> void:
+	scrap -= amount
+	scrap_spent += amount
+
+
+## True when offer i can be bought now: not sold, the scrap is there, and it still fits (an item below its max
+## count; a gun that can still level, or a free slot for a new one).
+func can_buy(i: int) -> bool:
+	if not shop_open or i < 0 or i >= shop_offers.size():
+		return false
+	var o: Dictionary = shop_offers[i]
+	if bool(o["sold"]) or int(o["price"]) > scrap:
+		return false
+	return why_not(i) == ""
+
+
+## Why offer i cannot be bought whatever scrap is held ("" = nothing stands in the way). The card shows it, so
+## no purchase is ever a surprise: the item would do nothing, or would cost more than its card says.
+func why_not(i: int) -> String:
+	var o: Dictionary = shop_offers[i]
+	if o["kind"] == "gun":
+		if _gun_offer_fits(o["id"]):
+			return ""
+		return "Already at its top level" if _holds_gun(o["id"]) else "No gun slot free"
+	var row: Dictionary = rules.item_by_id[o["id"]]
+	if int(player.items.get(row["id"], 0)) >= int(row["max"]):
+		return "You hold the most there is"
+	var only_armour := true
+	for pair in Rules.stat_pairs(row):
+		if pair[0] == "max_hp_add" and player.max_hp + int(pair[1]) < 1:
+			return "Needs more max HP than you have"
+		if pair[0] == "gun_slots_add" and player.gun_slots() + int(pair[1]) < 1:
+			return "You have no gun slot to give up"
+		if pair[0] != "armor_add":
+			only_armour = false
+	if only_armour and player.armor >= int(rules.t("armor_max")):
+		return "Armour is full"
+	return ""
+
+
+## True while the stat an item is bought for has something to act on. An item that fails this is not put on
+## the shelf (bigger crits with no crit chance, bigger blasts with nothing that blasts).
+func _item_useful(row: Dictionary) -> bool:
+	match str(row["stat1"]):
+		"crit_mult_add":
+			return player.crit_chance() > 0.0
+		"splash_mult":
+			if player.mods["volatile"] > 0.0:
+				return true
+			for g in player.guns:
+				if float(rules.weapons[g.id]["splash_radius"]) > 0.0:
+					return true
+			return false
+	return true
+
+
+func _gun_offer_fits(id: String) -> bool:
+	for g in player.guns:
+		if g.id == id or rules.base_of.get(g.id, "") == id:
+			return g.level < int(rules.t("gun_max_level"))
+	return player.guns.size() < player.gun_slots()
+
+
+func _buy(i: int) -> void:
+	if not can_buy(i):
+		return
+	var o: Dictionary = shop_offers[i]
+	var price := int(o["price"])
+	_spend(price)
+	o["sold"] = true
+	items_bought += 1
+	var bought_name := ""
+	var rarity := ""
+	if o["kind"] == "gun":
+		bought_name = rules.weapons[o["id"]]["name"]
+		_gun_changed(player.add_gun(o["id"]))
+	else:
+		var row: Dictionary = rules.item_by_id[o["id"]]
+		bought_name = row["name"]
+		rarity = row["rarity"]
+		player.add_item(row)
+	_reprice()  # a discount just bought lowers what is still on the shelf
+	_log.info("shop", "bought", {"stop": shop_visits, "kind": o["kind"], "id": o["id"], "price": price, "scrap": scrap})
+	_push_event(Events.Kind.ITEM_BOUGHT, {"item_kind": o["kind"], "id": o["id"], "name": bought_name, "price": price, "rarity": rarity})
+
+
+## Prices rise with every stop (income rises with the waves) and fall with the discount stat (capped; a
+## negative discount is a surcharge). Never below 1.
+func _price_growth() -> float:
+	return 1.0 + rules.t("shop_price_growth") * maxi(0, shop_visits - 1)
+
+
+func _price(base: float) -> int:
+	var discount := minf(player.mods["shop_discount"], rules.t("shop_discount_max"))
+	return maxi(1, ceili(base * _price_growth() * (1.0 - discount) - 1e-9))
+
+
+func _reprice() -> void:
+	for o in shop_offers:
+		o["price"] = _price(float(o["base"]))
+
+
+func _offer_ids() -> String:
+	var ids := PackedStringArray()
+	for o in shop_offers:
+		ids.append(String(o["id"]))
+	return ",".join(ids)
+
+
+## Fills the shelf: shop_slots offers, no id twice. Each is a gun with shop_gun_chance (when a gun offer is
+## possible), else an item. Everything here draws from shop_rng, never from the road's stream.
+func _roll_offers() -> void:
+	shop_offers.clear()
+	var taken := {}
+	for slot in int(rules.t("shop_slots")):
+		var offer := {}
+		if shop_rng.next_float() < rules.t("shop_gun_chance"):
+			offer = _roll_gun(taken)
+		if offer.is_empty():
+			offer = _roll_item(taken)
+		if offer.is_empty():
+			continue  # nothing left to sell in this slot
+		taken[offer["id"]] = true
+		shop_offers.append(offer)
+	_reprice()
+
+
+## A gun offer: one more level for a gun held below max, or (with a slot free) a gun not held.
+func _roll_gun(taken: Dictionary) -> Dictionary:
+	var ids: Array[String] = []
+	for g in player.guns:
+		var base: String = rules.base_of.get(g.id, g.id)
+		if g.level < int(rules.t("gun_max_level")) and not taken.has(base):
+			ids.append(base)
+	if player.guns.size() < player.gun_slots():
+		for row in rules.rewards:
+			if row["kind"] == "weapon" and not _holds_gun(row["id"]) and not taken.has(row["id"]):
+				ids.append(row["id"])
+	if ids.is_empty():
+		return {}
+	var id: String = ids[shop_rng.range_int(0, ids.size() - 1)]
+	# A level for a gun held is worth less than a whole new gun, and is priced so.
+	var base := rules.t("shop_gun_level_price") if _holds_gun(id) else rules.t("shop_gun_price")
+	return {"kind": "gun", "id": id, "base": base, "price": 0, "sold": false}
+
+
+## How likely each tier of rarities.tsv is at this stop (0 = not on offer yet). Luck multiplies every tier but
+## the first.
+func rarity_weights() -> Array[float]:
+	var out: Array[float] = []
+	var luck := maxf(0.0, 1.0 + player.mods["luck"])
+	for i in rules.rarities.size():
+		var r: Dictionary = rules.rarities[i]
+		var w := 0.0
+		if shop_visits >= int(r["first_wave"]):
+			w = minf(float(r["weight_max"]), float(r["weight"]) + float(r["weight_per_wave"]) * (shop_visits - int(r["first_wave"])))
+			if i > 0:
+				w *= luck
+		out.append(w)
+	return out
+
+
+## An item offer: roll a tier, then an item of it the player can still hold. A tier with nothing left hands
+## the slot to the nearest tier that is on offer at this stop (lower first); none left = no offer.
+func _roll_item(taken: Dictionary) -> Dictionary:
+	var weights := rarity_weights()
+	var total := 0.0
+	var tier := 0
+	for i in weights.size():
+		total += weights[i]
+		if weights[i] > 0.0:
+			tier = i  # if the roll lands exactly on the total, the last tier on offer takes it
+	var roll := shop_rng.next_float() * total
+	for i in weights.size():
+		roll -= weights[i]
+		if roll < 0.0:
+			tier = i
+			break
+	var order: Array[int] = [tier]
+	for d in range(1, weights.size()):
+		if tier - d >= 0:
+			order.append(tier - d)
+	for d in range(1, weights.size()):
+		if tier + d < weights.size():
+			order.append(tier + d)
+	for t in order:
+		if weights[t] <= 0.0:
+			continue
+		var tier_id: String = rules.rarities[t]["id"]
+		var pool: Array[Dictionary] = []
+		for row in rules.items:
+			if row["rarity"] == tier_id and int(player.items.get(row["id"], 0)) < int(row["max"]) and not taken.has(row["id"]) \
+					and _item_useful(row):
+				pool.append(row)
+		if pool.is_empty():
+			continue
+		var item: Dictionary = pool[shop_rng.range_int(0, pool.size() - 1)]
+		return {"kind": "item", "id": item["id"], "base": float(rules.rarities[t]["price"]) * float(item["price_mult"]), "price": 0, "sold": false}
+	return {}
+
+
+## What offer i shows: {kind, id, name, lines, lines_good (one bool per line: true = it helps, false = it is the
+## price), price, sold, affordable (the scrap is there), can_buy, why_not ("" or the reason it cannot be bought
+## at any price, see why_not()), owned, max, rarity (index in rarities.tsv; -1 for a gun), rarity_id,
+## rarity_name, color ("" for a gun: the screen has its own gun colour)}.
+## For a gun, owned and max are its level and the top level.
+func offer_card(i: int) -> Dictionary:
+	var o: Dictionary = shop_offers[i]
+	var card := {"kind": o["kind"], "id": o["id"], "name": "", "lines": PackedStringArray(), "lines_good": [true],
+		"price": int(o["price"]), "sold": bool(o["sold"]), "affordable": int(o["price"]) <= scrap, "can_buy": can_buy(i),
+		"why_not": "" if bool(o["sold"]) else why_not(i),
+		"owned": 0, "max": 0, "rarity": -1, "rarity_id": "", "rarity_name": "Gun", "color": ""}
+	if o["kind"] == "gun":
+		var id: String = o["id"]
+		var gun_name := String(rules.weapons[id]["name"])
+		var lv := 0
+		for g in player.guns:
+			if g.id == id or rules.base_of.get(g.id, "") == id:
+				lv = g.level
+		card["owned"] = lv
+		card["max"] = int(rules.t("gun_max_level"))
+		if lv > 0 and lv < int(rules.t("gun_max_level")):
+			card["name"] = "%s LV %d" % [gun_name, lv + 1]
+			card["lines"] = PackedStringArray([_level_text(id, lv + 1)])
+		elif lv > 0:
+			card["name"] = gun_name
+			card["lines"] = PackedStringArray(["A level 5 gun can only evolve"])
+		else:
+			card["name"] = "NEW: " + gun_name
+			card["lines"] = PackedStringArray(["Carry it alongside your guns"])
+		return card
+	var row: Dictionary = rules.item_by_id[o["id"]]
+	var tier: Dictionary = rules.rarity_by_id[row["rarity"]]
+	card["name"] = row["name"]
+	card["lines"] = Rules.item_lines(row)
+	card["lines_good"] = Rules.item_lines_good(row)
+	card["owned"] = int(player.items.get(row["id"], 0))
+	card["max"] = int(row["max"])
+	card["rarity"] = rules.rarities.find(tier)
+	card["rarity_id"] = tier["id"]
+	card["rarity_name"] = tier["name"]
+	card["color"] = tier["color"]
+	return card
+
+
+## The build as the player reads it: one row {stat, text, good} for every modifier that is not zero, in
+## Rules.PERK_STATS order. good = it helps the player (green), else it is a price paid (red).
+func stat_sheet() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for stat in Rules.PERK_STATS:
+		var v: float = player.mods[stat]
+		match stat:
+			"armor_add":
+				continue  # armour is spent as it is hit: the HUD shows what is left, a total bought would mislead
+			"revive":
+				v = player.revives_left()  # a second wind that was used is gone
+		if absf(v) < 1e-9:
+			continue
+		out.append({"stat": stat, "text": Rules.stat_text(stat, v), "good": Rules.stat_good(stat, v)})
+	return out
+
+
+## What the run came to, for the end screen and the saved profile (scripts/meta/profile.gd).
+func run_summary() -> Dictionary:
+	return {"character": character, "distance": distance, "score": score, "kills": kills, "bosses": bosses_beaten,
+		"scrap_collected": scrap_collected, "scrap_peak": scrap_peak, "items_bought": items_bought,
+		"evolutions": evolutions, "towers_deployed": towers_deployed, "best_gun_level": best_gun_level,
+		"near_misses": near_misses}
 
 
 func _game_over() -> void:
@@ -814,8 +1463,9 @@ const INPUT_GRID := 1.0 / 4096.0
 
 
 ## The input exactly as the sim will use it; record this, not the raw controller value.
-## "pick" is kept only while a level-up is open (choosing = true): then a pick is always an input change, so
-## the recorder (which writes changes) always records it, and a replay can treat it as one-shot.
+## "pick" is kept only while the sim waits for one (choosing = sim.waiting(): a card or the pit stop is open).
+## A pick is an action, not a held state: the recorder writes every input that carries one, and a replay
+## applies each exactly once, in order.
 static func quantize_input(inp: Dictionary, choosing := false) -> Dictionary:
 	var out := {}
 	if choosing and (typeof(inp.get("pick")) == TYPE_INT or typeof(inp.get("pick")) == TYPE_FLOAT):
@@ -857,4 +1507,15 @@ func state_hash() -> int:
 		if sh.active:
 			parts.append_array([sh.x, sh.z, sh.vx, sh.vz, sh.damage])
 	parts.append_array([xp, level, choices, pending_levels, choice_kind, pending_loot, player.perk_stacks, player.mods])
+	# Pit Stop update: the runner, the money, the shop, the items, and the counters the profile is fed from.
+	parts.append_array([character, scrap, scrap_start, scrap_collected, scrap_dropped, scrap_picked, scrap_missed,
+		scrap_spent, scrap_peak, _scrap_carry, _xp_carry, shop_open, shop_pending, shop_visits, shop_rerolls,
+		shop_paid_rerolls, shop_free_rerolls, shop_interest, shop_healed, shop_rng.state(), luck_rng.state(), bosses_beaten, items_bought, evolutions,
+		towers_deployed, near_misses, best_gun_level, player.items, player.revives_used, player.invuln_timer,
+		player.regen_carry, enemies.wave_add])
+	for o in shop_offers:
+		parts.append_array([o["kind"], o["id"], o["base"], o["price"], o["sold"]])
+	for d in drops.pool:
+		if d.active:
+			parts.append_array([d.serial, d.x, d.z, d.value])
 	return hash(parts)

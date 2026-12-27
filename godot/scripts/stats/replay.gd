@@ -21,7 +21,9 @@ class Result:
 	var stats: RunStats
 
 
-static func replay(path: String, sim_logger: GLog) -> Result:
+## `probe` (optional) is called around every step: probe.call(sim, false) just before it and probe.call(sim, true)
+## just after. tools/replay_cost.gd times the steps of a real run with it; the replay itself keeps no clock.
+static func replay(path: String, sim_logger: GLog, probe: Callable = Callable()) -> Result:
 	var r := Result.new()
 	var text := FileAccess.get_file_as_string(path)
 	if text == "":
@@ -44,7 +46,11 @@ static func replay(path: String, sim_logger: GLog) -> Result:
 	if not rules.ok():
 		r.errors.append("data invalid: %s" % "; ".join(rules.errors))
 		return r
-	var sim := Sim.new(rules, int(header["seed"]), sim_logger)
+	var runner := str(header.get("runner", RunRecorder.DEFAULT_RUNNER))
+	if not rules.character_by_id.has(runner):
+		r.errors.append("unknown runner '%s' in the header" % runner)
+		return r
+	var sim := Sim.new(rules, int(header["seed"]), sim_logger, {"character": runner})
 	if float(header.get("spawn_interval", 0.0)) > 0.0:
 		sim.enemies.set_manual_interval(float(header["spawn_interval"]))
 	var stats := RunStats.new()
@@ -92,37 +98,72 @@ static func replay(path: String, sim_logger: GLog) -> Result:
 		r.warnings.append("no end line (app closed or killed mid-run): replaying to the last checkpoint, tick %d" % last_tick)
 
 	var inp := {}
-	var guard := 0
-	while sim.tick < last_tick and not sim.over:
-		var pick := -1  # a level-up pick is one-shot: it must not answer a later level-up too
-		for e in by_tick.get(sim.tick, []):
+	var idle := 0
+	var cursor_tick := -1
+	var cursor := 0  # entries of the current tick already applied
+	while not sim.over:
+		if sim.tick != cursor_tick:
+			cursor_tick = sim.tick
+			cursor = 0
+		# The end line is the state after EVERY recorded input: a run that was quit inside the pit stop has
+		# picks at its last tick, and they are applied before the end is compared.
+		if sim.tick >= last_tick and (cursor >= (by_tick.get(sim.tick, []) as Array).size() or not sim.waiting()):
+			break
+		# Entries of this tick in file order, up to and including the next pick. A pick is an action: it gets
+		# one step of its own and is never applied twice (cards and the pit stop take several picks while no
+		# time passes, all recorded with the same tick).
+		var entries: Array = by_tick.get(sim.tick, [])
+		var pick := -1
+		while cursor < entries.size() and pick < 0:
+			var e: Dictionary = entries[cursor]
+			if e.has("pick") and not sim.waiting():
+				break  # picks are recorded only while the game waits for one: keep it until it does
+			cursor += 1
 			if e["type"] == "set":
 				sim.enemies.set_manual_interval(float(e["spawn_interval"]))
-			else:
-				inp = {}
-				for k in ["move", "target_x"]:
-					if e.has(k):
-						inp[k] = float(e[k])
-				if e.has("pick"):
-					pick = int(e["pick"])
+				continue
+			inp = {}
+			for k in ["move", "target_x"]:
+				if e.has(k):
+					inp[k] = float(e[k])
+			if e.has("pick"):
+				pick = int(e["pick"])
 		var step_inp := inp.duplicate()
 		if pick >= 0:
 			step_inp["pick"] = pick
 		var before := sim.tick
+		if probe.is_valid():
+			probe.call(sim, false)
 		sim.step(step_inp)
+		if probe.is_valid():
+			probe.call(sim, true)
 		if sim.tick == before and not sim.over:
-			guard += 1
-			if guard > 2:
-				r.errors.append("stuck at tick %d: the game waits for a level-up pick the recording does not have" % sim.tick)
-				return r
+			# No time passed: a card or the pit stop is open. That is fine while picks are still to come; with
+			# none left the recording cannot go on.
+			if pick < 0:
+				idle += 1  # a step that took no pick and passed no time
+				if idle > 2:
+					r.errors.append("stuck at tick %d: the game waits for a pick the recording does not have" % sim.tick)
+					return r
+			else:
+				idle = 0
 			continue
-		guard = 0
+		if cursor < entries.size():
+			r.errors.append("tick %d: the recording has %d more inputs for this tick than the game took (a pick it never asked for)" % [before, entries.size() - cursor])
+			return r
+		idle = 0
 		stats.step(sim)
 		if checks.has(sim.tick):
 			r.checks += 1
 			if checks[sim.tick] != sim.state_hash():
 				r.errors.append("diverged at tick %d: recorded hash %d, replay %d" % [sim.tick, checks[sim.tick], sim.state_hash()])
 				return r
+	# Only a file with an end line can have "too many" inputs: without one (app killed, or a copy taken while
+	# the game ran) the replay stops at the last checkpoint and whatever follows it was simply played later.
+	if not end.is_empty() and not sim.over and sim.tick == cursor_tick and cursor < (by_tick.get(sim.tick, []) as Array).size():
+		r.errors.append("tick %d: the recording ends with %d inputs the game never took (a pick it never asked for)" % [
+			sim.tick, (by_tick.get(sim.tick, []) as Array).size() - cursor])
+		return r
 	if not end.is_empty() and int(end["hash"]) != sim.state_hash():
 		r.errors.append("end hash differs: recorded %d, replay %d (tick %d)" % [int(end["hash"]), sim.state_hash(), sim.tick])
 		return r

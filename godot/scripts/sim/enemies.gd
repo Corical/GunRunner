@@ -46,6 +46,9 @@ var spawn_interval := 0.0
 var manual_interval := 0.0
 var spawning_paused := false
 var exhausted_count := 0
+## Extra enemies in every loose wave, on top of the cap (the player's wave_add stat: Loudhailer, Bait Crate).
+## The sim sets it before each update. Walls and boss summons are not changed; the pool still limits it.
+var wave_add := 0
 
 var _rules: Rules
 var _log: GLog
@@ -153,7 +156,7 @@ func _spawn_wave(distance: float, emit: Callable) -> void:
 			spawn_interval = _auto_interval(distance)
 		return
 	var cap := mini(int(_rules.t("wave_size_cap")), int(_rules.t("wave_size_max")) + int(_rules.t("escalation_wave_add")) * tier(distance))
-	var wave_size := mini(cap, 1 + int(floor(distance / _rules.t("wave_size_metres"))))
+	var wave_size := maxi(1, mini(cap, 1 + int(floor(distance / _rules.t("wave_size_metres")))) + wave_add)
 	var half := _half_road()
 	var gap := _rules.t("spawn_min_gap")
 	var used: Array[float] = []

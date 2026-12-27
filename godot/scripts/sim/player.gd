@@ -47,6 +47,14 @@ var trap_left := {}  ## trap id -> seconds its effect still runs (traps.tsv); in
 ## Level-up perk modifiers, all start at 0 (Rules.PERK_STATS); perk id -> stacks taken.
 var mods := {}
 var perk_stacks := {}
+## Pit stop items held: item id -> copies, in the order first bought (items.tsv; the sim's shop adds them).
+var items := {}
+## Second winds already spent this run; mods["revive"] counts the ones bought.
+var revives_used := 0
+## Seconds nothing can hurt the player (after a second wind).
+var invuln_timer := 0.0
+## Fraction of a healed HP the regen stat has built up.
+var regen_carry := 0.0
 
 var _rules: Rules
 var _log: GLog
@@ -108,6 +116,8 @@ func update_timers(dt: float) -> void:
 		frenzy_timer -= dt
 	if speed_timer > 0.0:
 		speed_timer -= dt
+	if invuln_timer > 0.0:
+		invuln_timer -= dt
 	if not trap_left.is_empty():
 		for id in trap_left.keys():
 			trap_left[id] -= dt
@@ -119,27 +129,56 @@ func weapon() -> Dictionary:
 	return _rules.weapons[weapon_id]
 
 
-## Fires gun number slot when its timer has reached the interval; the timer then resets to 0 (Babylon parity: the rate
-## is quantised to whole steps, see weapons.tsv).
+## Fires gun number slot when its timer has reached the interval. What the timer ran past the interval is kept
+## for the next shot (at most one step of it), so over time a gun fires at exactly its rate and every percent
+## of fire rate counts. (Until 27 Dec 2026 the timer went back to 0: rates were rounded to whole steps, and +6%
+## fire rate did nothing at all for four guns.)
 func try_fire(slot := 0) -> bool:
 	var g := guns[slot]
 	var rate: float = _rules.weapons[g.id]["fire_rate"]
 	if speed_timer > 0.0:
 		rate *= _rules.t("speed_buff_rate_mult")
-	rate *= 1.0 + mods["fire_rate_mult"]
+	rate *= fire_rate_factor()
 	for id in trap_left:
 		var row: Dictionary = _rules.trap_by_id[id]
 		if row["effect"] == "fire_rate_mult":
 			rate *= row["amount"]
-	if g.fire_timer >= 1.0 / rate:
-		g.fire_timer = 0.0
+	var interval := 1.0 / rate
+	if g.fire_timer >= interval - FIRE_EPSILON:
+		g.fire_timer = clampf(g.fire_timer - interval, 0.0, FIRE_CARRY_MAX)
 		return true
 	return false
 
 
-func shot_damage(slot := 0) -> int:
+## Sixty steps of 1/60 add up to a hair under one second: without this a 2-a-second gun fired every 31 steps.
+const FIRE_EPSILON := 1e-9
+## The most time a shot may hand on to the next one: one step. More would let a gun that was held back (a
+## jammer trap wearing off) fire a burst to catch up.
+const FIRE_CARRY_MAX := 1.0 / 60.0
+
+
+## Lasting fire-rate multiplier: perks and items, plus the Adrenal Pump's bonus for every HP missing.
+## Never below MIN_FACTOR, however many items with a price in fire rate are stacked.
+func fire_rate_factor() -> float:
+	var f: float = 1.0 + mods["fire_rate_mult"]
+	if mods["low_hp_fire_rate"] != 0.0 and hp < max_hp:
+		f += mods["low_hp_fire_rate"] * (max_hp - hp)
+	return maxf(MIN_FACTOR, f)
+
+
+## Lasting damage multiplier from perks and items (bonus: the sim's combo and scrap bonuses, see sim.damage_bonus).
+func damage_factor(bonus := 1.0) -> float:
+	return maxf(MIN_FACTOR, 1.0 + mods["damage_mult"]) * bonus
+
+
+## Lowest a stacked multiplier may fall to (items trade one stat for another; none may reach zero).
+const MIN_FACTOR := 0.2
+
+
+## bonus: a multiplier decided by the sim this step (combo and scrap bonuses); 1.0 = none.
+func shot_damage(slot := 0, bonus := 1.0) -> int:
 	var g := guns[slot]
-	var dmg: float = float(_rules.weapons[g.id]["damage"]) * (1.0 + mods["damage_mult"]) * level_mult(g.level)
+	var dmg: float = float(_rules.weapons[g.id]["damage"]) * damage_factor(bonus) * level_mult(g.level)
 	if frenzy_timer > 0.0:
 		dmg *= _rules.t("frenzy_damage_mult")
 	# Was ceil: one +8% pick made every 1-damage gun do 2 (2x) and stacks 2-5 did nothing (16 Oct critique).
@@ -162,15 +201,16 @@ func gun_power(g: Gun) -> float:
 
 ## Single-target damage per second of the whole loadout with every lasting modifier (perks, levels, crit), timed
 ## buffs (frenzy, speed) left out. A yardstick for enemy hp, logged at each boss; splash and chains not counted.
-func dps() -> float:
+## bonus: the sim's combo and scrap bonuses at this moment (sim.damage_bonus()); 1.0 = none.
+func dps(bonus := 1.0) -> float:
 	var total := 0.0
-	var rate_mult: float = 1.0 + mods["fire_rate_mult"]
+	var rate_mult := fire_rate_factor()
 	for g in guns:
 		var w: Dictionary = _rules.weapons[g.id]
 		var bullets := float(w["bullet_count"]) + int(mods["extra_bullets"])
-		total += float(w["damage"]) * (1.0 + mods["damage_mult"]) * level_mult(g.level) * bullets \
+		total += float(w["damage"]) * damage_factor(bonus) * level_mult(g.level) * bullets \
 			* float(w["fire_rate"]) * rate_mult
-	return total * (1.0 + crit_chance())
+	return total * (1.0 + crit_chance() * (1.0 + mods["crit_mult_add"]))
 
 
 ## Picks up the gun with this id. Returns {action: levelled|maxed|added|replaced, slot, gun, level, replaced}.
@@ -183,18 +223,24 @@ func add_gun(id: String) -> Dictionary:
 				return _gun_result("maxed", i, "")
 			guns[i].level += 1
 			return _gun_result("levelled", i, "")
-	if guns.size() < int(_rules.t("gun_slots")):
+	if guns.size() < gun_slots():
 		guns.append(_new_gun(id))
 		weapon_id = id
 		return _gun_result("added", guns.size() - 1, "")
-	var weakest := 0
-	for i in range(1, guns.size()):
-		if gun_power(guns[i]) < gun_power(guns[weakest]):
-			weakest = i
+	var weakest := weakest_gun()
 	var old := guns[weakest].id
 	guns[weakest] = _new_gun(id)
 	weapon_id = id
 	return _gun_result("replaced", weakest, old)
+
+
+## Slot of the gun a new gun would replace when every slot is taken: the one with the least gun_power.
+func weakest_gun() -> int:
+	var weakest := 0
+	for i in range(1, guns.size()):
+		if gun_power(guns[i]) < gun_power(guns[weakest]):
+			weakest = i
+	return weakest
 
 
 ## Guns that may evolve now: at gun_max_level, with a stack of their perk. Slot order.
@@ -249,13 +295,14 @@ func add_armor(amount: int) -> void:
 func apply_perk(row: Dictionary) -> void:
 	var stat: String = row["stat"]
 	perk_stacks[row["id"]] = perk_stacks.get(row["id"], 0) + 1
-	_add_stat(stat, float(row["amount"]))
+	add_stat(stat, float(row["amount"]))
 	if row.get("cost_stat", "-") != "-":  # the price of a risk perk (Glass Cannon: -2 max HP)
-		_add_stat(row["cost_stat"], float(row["cost_amount"]))
+		add_stat(row["cost_stat"], float(row["cost_amount"]))
 	_log.info("player", "perk", {"perk": row["id"], "stacks": perk_stacks[row["id"]], "stat": stat, "total": mods[stat]})
 
 
-func _add_stat(stat: String, amount: float) -> void:
+## Adds to one modifier (Rules.PERK_STATS): a perk, an item or the runner's own. Max HP and armour act at once.
+func add_stat(stat: String, amount: float) -> void:
 	mods[stat] += amount
 	match stat:
 		"max_hp_add":
@@ -265,14 +312,40 @@ func _add_stat(stat: String, amount: float) -> void:
 			add_armor(int(amount))
 
 
-## The max-HP pickup's cap; Vitality perks raise it.
+## Takes one copy of a pit stop item (items.tsv row): every stat column is added once.
+func add_item(row: Dictionary) -> void:
+	items[row["id"]] = int(items.get(row["id"], 0)) + 1
+	for pair in Rules.stat_pairs(row):
+		add_stat(pair[0], pair[1])
+	_log.info("player", "item", {"item": row["id"], "copies": items[row["id"]]})
+
+
+## Guns the player can carry: tuning gun_slots plus what items and the runner add; never fewer than 1.
+func gun_slots() -> int:
+	return maxi(1, int(_rules.t("gun_slots")) + int(mods["gun_slots_add"]))
+
+
+## Second winds still unspent.
+func revives_left() -> int:
+	return maxi(0, int(mods["revive"]) - revives_used)
+
+
+## A second wind catches a killing blow: back on half HP, and nothing can hurt for `seconds`.
+func revive(seconds: float) -> void:
+	revives_used += 1
+	hp = maxi(1, int(ceil(max_hp / 2.0)))
+	invuln_timer = seconds
+
+
+## The max-HP pickup's cap; Vitality perks raise it, items with a price in max HP lower it. Never below 1.
 func max_hp_cap() -> int:
-	return int(_rules.t("max_hp")) + int(mods["max_hp_add"])
+	return maxi(1, int(_rules.t("max_hp")) + int(mods["max_hp_add"]))
 
 
+## The +MAX HP pickup. It can only help: a player already above the cap keeps what they have.
 func add_max_hp(amount: int) -> void:
-	max_hp = mini(max_hp_cap(), max_hp + amount)
-	hp = mini(max_hp, hp + amount)
+	max_hp = maxi(max_hp, mini(max_hp_cap(), max_hp + amount))
+	hp = clampi(hp + amount, hp, max_hp)
 
 
 ## Holds only this gun, at level 1 (debug --weapon, replays, bench, tests).

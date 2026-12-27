@@ -5,6 +5,8 @@ extends Node
 ## Replay a recorded run (user://runs/*.jsonl, also pulled off the phone): -- --replay=C:/path/run-N.jsonl
 ## Headless batch, the bot plays every run (see batch/batch_runner.gd):
 ##   godot --headless --path godot -- --seed=7 [--runs=1] [--ticks=72000] [--log=C:/path/run.log]
+##     [--runner=bruiser] [--shop=none] (the bot buys nothing) [--no-scrap] (the bot does not steer for scrap)
+## Windowed too: --runner=<characters.tsv id> starts as that runner (unlocked or not: a debug start).
 
 const GLog = preload("res://scripts/log/logger.gd")
 const Sinks = preload("res://scripts/log/sinks.gd")
@@ -36,7 +38,7 @@ func _ready() -> void:
 		get_tree().quit(replay_code)
 		return
 	if headless and (args.has("ticks") or args.has("runs")):
-		var code := BatchRunner.run(logger, _file_sink, seed_value, int(args.get("runs", 1)), int(args.get("ticks", BatchRunner.DEFAULT_TICK_CAP)))
+		var code := BatchRunner.run(logger, _file_sink, seed_value, int(args.get("runs", 1)), int(args.get("ticks", BatchRunner.DEFAULT_TICK_CAP)), args)
 		_file_sink.close()
 		get_tree().quit(code)
 		return

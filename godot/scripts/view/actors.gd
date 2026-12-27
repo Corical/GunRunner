@@ -352,10 +352,12 @@ var _bullet_looks := {}  ## weapon id -> [size, Color, stretch, arc, grow, trail
 
 func _bullet_look(weapon_id: String) -> Array:
 	if not _bullet_looks.has(weapon_id):
-		var w: Dictionary = _sim.rules.weapons[weapon_id]
-		var lk: Dictionary = _sim.rules.weapon_looks[weapon_id]
-		_bullet_looks[weapon_id] = [float(w["bullet_size"]), Color(w["bullet_color"]), float(lk["bullet_stretch"]),
-			float(lk["bullet_arc"]), float(lk["bullet_grow"]), int(lk["smoke_trail"]) == 1]
+		# An id without a row (damage can come from things that are not guns) is drawn as a plain round bullet.
+		var w: Dictionary = _sim.rules.weapons.get(weapon_id, {})
+		var lk: Dictionary = _sim.rules.weapon_looks.get(weapon_id, {})
+		_bullet_looks[weapon_id] = [float(w.get("bullet_size", 0.2)), Color(String(w.get("bullet_color", "#FBBF24"))),
+			float(lk.get("bullet_stretch", 1.0)), float(lk.get("bullet_arc", 0.0)), float(lk.get("bullet_grow", 0.0)),
+			int(lk.get("smoke_trail", 0)) == 1]
 	return _bullet_looks[weapon_id]
 
 

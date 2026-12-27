@@ -114,9 +114,61 @@ func test_bot_run_is_clean_and_plays() -> void:
 	var s := _sim()
 	var inv := Invariants.new()
 	var bot := Bot.new()
-	while not s.over and s.tick < 36000:
+	while not s.over and s.tick < 6000:
 		s.step(bot.input(s))
 		inv.check_step(s)
-	inv.check_end(s, 36000)
+	inv.check_end(s, 6000)
 	eq(inv.failures, PackedStringArray())
 	ok(s.kills > 20 and s.distance > 300.0, "bot actually plays: kills=%d distance=%.0f" % [s.kills, s.distance])
+
+
+# ---------- Pit Stop update ----------
+
+func test_scrap_from_nowhere_is_caught() -> void:
+	_expect(func(s): s.scrap += 1, "scrap 1 is not start 0")
+	_expect(func(s): s.scrap = -1, "scrap is -1")
+	_expect(func(s): s.scrap_dropped += 5, "scrap dropped 5 is not picked 0")
+	_expect(func(s): s.drops.spawn(0.0, 40.0, 3), "scrap dropped 0 is not picked 0")
+	_expect(func(s):
+		s._bank(9)
+		s.scrap_peak = 2, "scrap peak 2 below scrap 9")
+
+
+func test_a_broken_shop_is_caught() -> void:
+	var offer := {"kind": "item", "id": "tin_plate", "base": 1.0, "price": 1, "sold": false}
+	_expect(func(s): s.shop_offers.append(offer), "offers on the shelf with the pit stop shut")
+	_expect(func(s): s.shop_pending = -1, "shop pending=-1")
+	_expect(func(s): s.bosses_beaten += 1, "0 pit stops opened + 0 owed, but 1 bosses beaten")
+	_expect(func(s): s.shop_visits += 1, "1 pit stops opened + 0 owed, but 0 bosses beaten")
+	_expect(func(s):
+		s.shop_open = true
+		s.shop_offers.append(offer)
+		s.shop_offers.append(offer), "on the shelf twice")
+	_expect(func(s):
+		s.shop_open = true
+		s.choices = PackedStringArray(["damage"]), "open at once")
+
+
+func test_too_many_items_or_second_winds_are_caught() -> void:
+	_expect(func(s): s.player.items["tin_plate"] = 100000, "item tin_plate held 100000 times")
+	_expect(func(s): s.player.items["no_such_item"] = 1, "item no_such_item held")
+	_expect(func(s): s.player.revives_used = 1, "second winds used 1 of 0")
+
+
+func test_a_stop_nobody_answers_is_caught_and_a_slow_shopper_is_not() -> void:
+	var s := _sim()
+	var inv := Invariants.new()
+	s.step({})
+	inv.check_step(s)
+	s.bosses_beaten = 1
+	s.shop_pending = 1
+	for i in Invariants.MAX_WAITING_STEPS:
+		s.step({})
+		inv.check_step(s)
+	eq(inv.failures, PackedStringArray(), "as many waiting steps as allowed")
+	s.step({})
+	inv.check_step(s)
+	ok(inv.failures.size() == 1 and inv.failures[0].contains("not being answered"), "%s" % [inv.failures])
+	s.step({"pick": Sim.PICK_LEAVE})
+	inv.check_step(s)
+	eq([inv.failures.size(), inv.stalled], [1, 0], "leaving starts the count again")

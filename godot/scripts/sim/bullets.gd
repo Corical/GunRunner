@@ -29,6 +29,10 @@ class Bullet:
 
 var pool: Array[Bullet] = []
 var exhausted_count := 0
+## Lowest a stacked range or blast multiplier may fall to (items trade one stat for another).
+const MIN_FACTOR := 0.2
+## Fan of a one-bullet gun that fires exactly one extra bullet (the fan for more is 0.8 for each extra).
+const FAN_OF_TWO := 0.3
 
 var _rules: Rules
 var _log: GLog
@@ -48,7 +52,9 @@ func fire(x: float, z: float, weapon: Dictionary, damage: int, mods := {}) -> in
 	var extra := int(mods.get("extra_bullets", 0.0))
 	var count: int = int(weapon["bullet_count"]) + extra
 	# A single-shot weapon with Split Shot fans its bullets out a little; spread weapons keep their own fan.
-	var spread: float = weapon["bullet_spread"] if int(weapon["bullet_count"]) > 1 else 0.8 * extra
+	# One extra bullet gets a narrow fan: at 0.8 the pair flew 3.2 m/s apart and both missed a target dead ahead
+	# past 28 m, so a second bullet made aimed fire worse.
+	var spread: float = weapon["bullet_spread"] if int(weapon["bullet_count"]) > 1 else (FAN_OF_TWO if extra == 1 else 0.8 * extra)
 	var fired := 0
 	for i in count:
 		var b := _inactive()
@@ -72,8 +78,11 @@ func fire(x: float, z: float, weapon: Dictionary, damage: int, mods := {}) -> in
 		b.start_z = z
 		b.damage = damage
 		b.penetration = int(weapon["penetration"]) + int(mods.get("pierce_add", 0.0))
-		b.splash_radius = weapon["splash_radius"]
-		b.max_range = float(weapon["max_range"]) * (1.0 + mods.get("range_mult", 0.0))
+		b.splash_radius = float(weapon["splash_radius"]) * maxf(MIN_FACTOR, 1.0 + mods.get("splash_mult", 0.0))
+		# A price in range never takes a gun below range_floor (or below its own range, if that is shorter): a
+		# boss that holds its distance must stay in reach of every gun.
+		var full_range := float(weapon["max_range"])
+		b.max_range = maxf(full_range * maxf(MIN_FACTOR, 1.0 + mods.get("range_mult", 0.0)), minf(full_range, _rules.t("range_floor")))
 		b.weapon_id = weapon["id"]
 		b.detonates = bool(weapon.get("detonates", false))
 		b.chain_arcs = int(weapon.get("chain_arcs", 0))

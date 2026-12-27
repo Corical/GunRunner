@@ -9,7 +9,7 @@ const K = Events.Kind
 
 const HANDLED := [K.FIRED, K.ENEMY_KILLED, K.PLAYER_HURT, K.EXPLOSION, K.PICKUP, K.PERK_TAKEN, K.LEVEL_UP,
 	K.BOSS_STARTED, K.BOSS_CONTACT, K.BOSS_DEFEATED, K.ICE_SHATTERED, K.GAME_OVER, K.CRIT, K.TRAP_DESTROYED,
-	K.TRAP_TRIGGERED]
+	K.TRAP_TRIGGERED, K.ITEM_BOUGHT, K.REVIVED]
 
 ## Per-weapon kick comes from data/weapon_looks.tsv (kick_ms, kick_amp); set by play_mode.
 var fire_kick := {}  ## weapon id -> [ms, amplitude]
@@ -70,6 +70,10 @@ func handle(events: Array) -> void:
 				_train(2, 120, 160, 0.9)
 			K.BOSS_DEFEATED:
 				_train(4, 60, 90, 1.0)
+			K.ITEM_BOUGHT:
+				_buzz(14, 0.35)
+			K.REVIVED:
+				_buzz(24, 0.45, true)  # comes with the blow it survives, so it has to cut in
 			K.GAME_OVER:
 				_buzz(300, 1.0, true)
 

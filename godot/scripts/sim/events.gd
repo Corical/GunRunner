@@ -44,10 +44,20 @@ enum Kind {
 	UPGRADE_LOST,     ## serial, reward, x, z (its pair partner was freed first: pick one, lose the other)
 	BOSS_SUMMONED,    ## boss, x, z, count (minions it called in; count 0 = enemy pool full)
 	BOSS_SHOT,        ## boss, x, z (a shot left the boss; its flight is read from boss.shots)
+	# Pit Stop update (27 Dec 2026). New kinds go at the END: recorded logs keep kinds by number.
+	SCRAP_COLLECTED,  ## x, z, amount (banked, after salvage), total (scrap now held)
+	SHOP_OPENED,      ## wave (pit stop number), scrap, interest (scrap it paid), healed (HP the stop gave)
+	SHOP_REROLLED,    ## cost, rerolls (at this stop so far)
+	ITEM_BOUGHT,      ## item_kind (item|gun), id, name, price, rarity (rarities.tsv id; "" for a gun)
+	SHOP_CLOSED,      ## wave, scrap
+	DODGED,           ## x, z, by (what would have hit)
+	REVIVED,          ## x, z, hp (a second wind caught a killing blow)
+	PLAYER_HEALED,    ## amount, source (lifesteal|regen|stop), hp
+	NEAR_MISS,        ## x, z, enemy, score_gain, scrap (banked by it; 0 without the stat)
 }
 
 ## Damage sources, for ENEMY_HIT / ENEMY_KILLED / PLAYER_HURT.
-const SOURCES := ["bullet", "splash", "chain", "burn", "poison", "enemy", "boss"]
+const SOURCES := ["bullet", "splash", "chain", "burn", "poison", "enemy", "boss", "thorns", "volatile"]
 
 
 static func kind_name(kind: int) -> String:

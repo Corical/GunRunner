@@ -13,13 +13,41 @@ const K = Events.Kind
 const HANDLED := [K.FIRED, K.ENEMY_HIT, K.ENEMY_KILLED, K.PLAYER_HURT, K.COMBO_BROKEN, K.ICE_HIT, K.ICE_SHATTERED,
 	K.PICKUP, K.GUN_CHANGED, K.CHAIN_ARC, K.LOOT_TAKEN, K.SHIELD_HIT, K.ENEMY_HEALED, K.ENEMY_SPLIT, K.TOWER_DEPLOYED, K.BOSS_STARTED, K.BOSS_HIT, K.BOSS_CONTACT, K.BOSS_WRAPPED, K.BOSS_DEFEATED,
 	K.GAME_OVER, K.POOL_EXHAUSTED, K.LEVEL_UP, K.PERK_TAKEN, K.EXPLOSION, K.CRIT, K.TRAP_HIT, K.TRAP_DESTROYED,
-	K.TRAP_TRIGGERED, K.UPGRADE_LOST, K.BOSS_SUMMONED, K.BOSS_SHOT]
+	K.TRAP_TRIGGERED, K.UPGRADE_LOST, K.BOSS_SUMMONED, K.BOSS_SHOT, K.SCRAP_COLLECTED, K.DODGED, K.NEAR_MISS,
+	K.PLAYER_HEALED, K.REVIVED]
 
 const EMITTERS := 72  ## rocket trails add ~60 short-lived puffs per second
 const LABELS := 40
 const MAX_BURSTS_PER_FRAME := 8
 const MAX_TEXTS_PER_FRAME := 6
+const MAX_BLASTS_PER_FRAME := 2  ## fire and smoke of explosions; kills that explode can chain through a crowd
+const TALLY_LABELS := 4   ## labels each running total keeps for itself, after the LABELS shared ones
+const TALLY_JOIN := 0.25  ## seconds: gains closer together than this grow one number
+const LABEL_PIXEL := 0.02  ## metres of the world per font pixel
+const BIG_FONT := 72
+const BIG_VIEW_SHARE := 0.9  ## a big text is at most this share of the view's width, and of its height
+const ZOOM_IN := 0.88        ## the closest zoom() goes: big texts are sized to fit even then
+const CALL_GAP := 0.3     ## seconds between two "DODGE" or two "CLOSE!"
 const TEXT_LIFE := 0.9
+
+## A number that grows while gains keep coming ("+3", "+8", "+15") and floats away when they stop.
+class Tally:
+	extends RefCounted
+	var colour: Color
+	var side: float          ## metres beside the player (sim x)
+	var first_label: int
+	var turn := 0
+	var total := 0
+	var open_for := 0.0      ## seconds left in which a gain still joins this number
+	var changed := false
+	var x := 0.0
+	var z := 0.0
+
+	func _init(label_colour: Color, beside: float, first: int) -> void:
+		colour = label_colour
+		side = beside
+		first_label = first
+
 
 var flash_requests: Array[int] = []  ## enemy serials to flash this frame; read and cleared by Actors
 
@@ -33,12 +61,19 @@ var _next_emitter := 0
 var _labels: Array[Label3D] = []
 var _label_age: Array[float] = []
 var _label_rise: Array[float] = []
+var _label_half: Array[float] = []  ## half the width of a big text in metres; 0 for a small one
 var _next_label := 0
 var _shake := 0.0
 var _shake_time := 0.0
 var _zoom := 1.0
 var _bursts_this_frame := 0
 var _texts_this_frame := 0
+var _blasts_this_frame := 0
+var _scrap := Tally.new(Color("#FCD34D"), -1.3, LABELS)
+var _healed := Tally.new(Color("#4ADE80"), 1.3, LABELS + TALLY_LABELS)
+var _clock := 0.0
+var _called_at := {}  ## event kind -> view time its word was last shown
+var _player_x := 0.0  ## where the first gun last fired: for events that carry no place
 var skipped := 0  ## effects dropped by the per-frame caps (telemetry)
 
 
@@ -83,13 +118,13 @@ func setup(rules: Rules, camera: Camera3D) -> void:
 		p.process_material = m
 		add_child(p)
 		_emitters.append(p)
-	for i in LABELS:
+	for i in LABELS + TALLY_LABELS * 2:
 		var l := Label3D.new()
 		l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 		l.no_depth_test = true
 		# World-sized: numbers far down the road are small, near ones big (fixed size piled up at the horizon).
 		l.fixed_size = false
-		l.pixel_size = 0.02
+		l.pixel_size = LABEL_PIXEL
 		l.font_size = 40
 		l.outline_size = 10
 		l.render_priority = 20
@@ -99,13 +134,17 @@ func setup(rules: Rules, camera: Camera3D) -> void:
 		_labels.append(l)
 		_label_age.append(TEXT_LIFE)
 		_label_rise.append(0.0)
+		_label_half.append(0.0)
 
 
 ## Called once per frame with every event from the sim steps run this frame.
 func handle(events: Array) -> void:
+	var boss := {}  ## the BOSS_DEFEATED of this batch: scrap paid at its exact place is the boss's pay
 	for ev in events:
 		match ev["kind"]:
 			K.FIRED:
+				if int(ev.get("slot", 0)) == 0:
+					_player_x = float(ev["x"])
 				_muzzle(ev)
 			K.ENEMY_HIT:
 				flash_requests.append(ev["serial"])
@@ -165,6 +204,7 @@ func handle(events: Array) -> void:
 			K.BOSS_WRAPPED:
 				_text({"x": 0.0, "z": 15.0}, "IT'S COMING BACK!", Color("#F87171"), 4.0, 1.6, true)
 			K.BOSS_DEFEATED:
+				boss = ev
 				shake(1.0, 0.7)
 				for i in 3:
 					_burst(ev, (i - 1) * 1.5, 2.0 + i, Color("#DC2626") if i != 1 else Color("#FBBF24"), 32, 1.0, 9.0, true)
@@ -187,10 +227,35 @@ func handle(events: Array) -> void:
 				_emit(at, Color("#FDE047"), 14, 0.3, 6.0, 1.2, false)
 				_text(ev, "%d!" % ev["amount"], Color("#FB923C"), 3.5, 1.6, true)
 			K.EXPLOSION:
-				_emit(WorldView.view_pos(float(ev["x"]), float(ev["z"]), 0.8), Color("#FB923C"), 40, 0.6, 9.0, 3.0, false)
-				_emit(WorldView.view_pos(float(ev["x"]), float(ev["z"]), 1.2), Color(0.45, 0.45, 0.5, 0.8), 18, 1.2, 1.5, 2.5, true)
+				if _blasts_this_frame < MAX_BLASTS_PER_FRAME:
+					_blasts_this_frame += 1
+					_emit(WorldView.view_pos(float(ev["x"]), float(ev["z"]), 0.8), Color("#FB923C"), 40, 0.6, 9.0, 3.0, false)
+					_emit(WorldView.view_pos(float(ev["x"]), float(ev["z"]), 1.2), Color(0.45, 0.45, 0.5, 0.8), 18, 1.2, 1.5, 2.5, true)
+				else:
+					skipped += 1
 				_ring(ev, float(ev["radius"]))
 				shake(0.35, 0.25)
+			K.SCRAP_COLLECTED:
+				if not boss.is_empty() and ev["x"] == boss["x"] and ev["z"] == boss["z"]:
+					_text(ev, "+%d SCRAP" % ev["amount"], _scrap.colour, 2.4, 1.4, true)
+				else:
+					_gain(_scrap, int(ev["amount"]), ev)
+			K.PLAYER_HEALED:
+				_gain(_healed, int(ev["amount"]), ev)
+			K.DODGED:
+				if _may_call(K.DODGED):
+					_text(_at_player(ev), "DODGE", Color("#A5F3FC"), 3.4, 1.4)
+			K.NEAR_MISS:
+				_gain(_scrap, int(ev["scrap"]), {})  # banked without a SCRAP_COLLECTED; shown at the player
+				if _may_call(K.NEAR_MISS):
+					_text(_at_player(ev), "CLOSE!", Color("#FDBA74"), 2.4, 1.0)
+			K.REVIVED:
+				var here := _at_player(ev)
+				_burst(here, 0.0, 1.2, Color("#FDE047"), 40, 0.9, 8.0, true)
+				_ring(here, 6.0)
+				_text(here, "SECOND WIND", Color("#FDE047"), 4.0, 1.4, true)
+				shake(0.5, 0.35)
+				zoom(ZOOM_IN)
 			K.COMBO_BROKEN, K.POOL_EXHAUSTED, K.LEVEL_UP, K.PERK_TAKEN:
 				pass  # shown by the HUD / level-up cards / logged; no world effect
 
@@ -198,10 +263,14 @@ func handle(events: Array) -> void:
 ## camera_base: where the camera is without shake this frame (the world view's follow camera).
 func update(view_dt: float, camera_base: Transform3D) -> void:
 	_cam_base = camera_base
+	_clock += view_dt
+	_update_tally(_scrap, view_dt)
+	_update_tally(_healed, view_dt)
 	_update_rings(view_dt)
 	_update_bolts(view_dt)
 	_bursts_this_frame = 0
 	_texts_this_frame = 0
+	_blasts_this_frame = 0
 	for i in _labels.size():
 		if not _labels[i].visible:
 			continue
@@ -212,6 +281,8 @@ func update(view_dt: float, camera_base: Transform3D) -> void:
 			_labels[i].visible = false
 			continue
 		_labels[i].position.y += _label_rise[i] * view_dt
+		if _label_half[i] > 0.0:
+			_keep_in_view(i)
 		_labels[i].modulate.a = 1.0 - t * t
 		_labels[i].outline_modulate.a = 1.0 - t * t
 	_update_camera(view_dt)
@@ -342,6 +413,10 @@ func reset() -> void:
 	_shake_time = 0.0
 	_zoom = 1.0
 	flash_requests.clear()
+	_called_at.clear()
+	for tally: Tally in [_scrap, _healed]:
+		tally.open_for = 0.0
+		tally.changed = false
 	for l in _labels:
 		l.visible = false
 	for p in _emitters:
@@ -394,7 +469,9 @@ func _emit(pos: Vector3, colour: Color, amount: int, life: float, speed: float, 
 
 
 func _muzzle(ev: Dictionary) -> void:
-	var lk: Dictionary = _rules.weapon_looks[ev["weapon"]]
+	var lk: Dictionary = _rules.weapon_looks.get(ev["weapon"], {})
+	if lk.is_empty():
+		return
 	var spec := [lk["muzzle_color"], lk["muzzle_sparks"], lk["muzzle_smoke"]]
 	var at := WorldView.view_pos(float(ev["x"]), float(ev["z"]) + 1.2, 1.1)
 	if spec[1] > 0:
@@ -439,8 +516,14 @@ func _perk_name(id: String) -> String:
 	return id.to_upper()
 
 
+## The id itself when no row of weapons.tsv has it.
+func _gun_name(id: String) -> String:
+	var row: Dictionary = _rules.weapons.get(id, {})
+	return String(row.get("name", id)).to_upper()
+
+
 func _gun_text(ev: Dictionary) -> String:
-	var gun := String(_rules.weapons[ev["gun"]]["name"]).to_upper()
+	var gun := _gun_name(ev["gun"])
 	match ev["action"]:
 		"levelled":
 			return "%s LV %d" % [gun, ev["level"]]
@@ -450,7 +533,7 @@ func _gun_text(ev: Dictionary) -> String:
 		"evolved":
 			return "EVOLVED: %s!" % gun
 		"replaced":
-			return "%s REPLACES %s" % [gun, String(_rules.weapons[ev["replaced"]]["name"]).to_upper()]
+			return "%s REPLACES %s" % [gun, _gun_name(ev["replaced"])]
 	return "+ %s" % gun
 
 
@@ -459,17 +542,86 @@ func _text(ev: Dictionary, text: String, colour: Color, y: float, rise: float, b
 		skipped += 1
 		return
 	_texts_this_frame += 1
-	var l := _labels[_next_label]
 	var i := _next_label
-	_next_label = (_next_label + 1) % _labels.size()
+	_next_label = (_next_label + 1) % LABELS
+	_show_label(i, ev, text, colour, y, rise, big)
+
+
+func _show_label(i: int, ev: Dictionary, text: String, colour: Color, y: float, rise: float, big := false) -> void:
+	var l := _labels[i]
 	l.text = text
-	l.font_size = 72 if big else 40
+	l.font_size = BIG_FONT if big else 40
 	l.modulate = colour
 	l.outline_modulate = Color(0, 0, 0, 1)
 	l.position = WorldView.view_pos(float(ev.get("x", 0.0)), float(ev.get("z", 0.0)), y)
 	l.visible = true
 	_label_age[i] = 0.0
 	_label_rise[i] = rise
+	var pixel := LABEL_PIXEL
+	_label_half[i] = 0.0
+	if big:
+		var wide := ThemeDB.fallback_font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, BIG_FONT).x + l.outline_size * 2.0
+		var view := _half_view(l.position, _cam_fov * ZOOM_IN)
+		pixel = minf(LABEL_PIXEL, 2.0 * BIG_VIEW_SHARE * minf(view.x, view.y) / wide)
+		_label_half[i] = wide * pixel / 2.0
+		_keep_in_view(i)
+	l.pixel_size = pixel
+
+
+## Half the width and height, in metres, of what the camera sees at the depth of `pos`.
+func _half_view(pos: Vector3, fov: float) -> Vector2:
+	var depth := maxf(1.0, -(_cam_base.affine_inverse() * pos).z)
+	var half_high := depth * tan(deg_to_rad(fov) / 2.0)
+	var window := get_viewport().get_visible_rect().size
+	return Vector2(half_high * window.x / window.y, half_high)
+
+
+## Slides a big text sideways until all of it is on the screen, wherever the player stands.
+func _keep_in_view(i: int) -> void:
+	var l := _labels[i]
+	var beside := (_cam_base.affine_inverse() * l.position).x
+	var room := maxf(0.0, _half_view(l.position, _cam_fov * _zoom).x * 0.96 - _label_half[i])
+	l.position += _cam_base.basis.x * (clampf(beside, -room, room) - beside)
+
+
+## The event's own place, or the player's when it has none.
+func _at_player(ev: Dictionary) -> Dictionary:
+	return {"x": ev.get("x", _player_x), "z": ev.get("z", _rules.t("player_z"))}
+
+
+func _may_call(kind: int) -> bool:
+	if _clock - float(_called_at.get(kind, -CALL_GAP)) < CALL_GAP:
+		skipped += 1
+		return false
+	_called_at[kind] = _clock
+	return true
+
+
+func _gain(tally: Tally, amount: int, ev: Dictionary) -> void:
+	if amount <= 0:
+		return
+	if tally.open_for <= 0.0:
+		tally.total = 0
+		tally.turn = (tally.turn + 1) % TALLY_LABELS
+	tally.total += amount
+	tally.open_for = TALLY_JOIN
+	tally.changed = true
+	var here := _at_player(ev)
+	tally.x = float(here["x"])
+	tally.z = float(here["z"])
+
+
+## Draws the number at most once a frame, however many gains came in. It hangs still while it grows.
+func _update_tally(tally: Tally, dt: float) -> void:
+	if tally.open_for <= 0.0:
+		return
+	var i := tally.first_label + tally.turn
+	if tally.changed:
+		tally.changed = false
+		_show_label(i, {"x": tally.x + tally.side, "z": tally.z}, "+%d" % tally.total, tally.colour, 2.8, 0.0)
+	tally.open_for -= dt
+	if tally.open_for <= 0.0:
+		_label_rise[i] = 1.4
 
 
 func _pickup_text(ev: Dictionary) -> String:

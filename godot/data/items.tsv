@@ -1,0 +1,53 @@
+#schema 1
+# Pit stop items (27 Dec 2026). Bought with scrap after a boss.
+# Names, effects and numbers are GunRunner's own, first guesses: tune from bot batches and run logs.
+# rarity: a rarities.tsv id. max: how many of it one run may hold. price_mult: times the tier's price.
+# stat1..3 / amount1..3: Rules.PERK_STATS names, added once per copy ('-' and 0 = unused). A negative
+# amount is the item's price in another stat. The text on the card is built from these rows
+# (Rules.stat_text), so a card can only say what the item does.
+id	name	rarity	max	price_mult	stat1	amount1	stat2	amount2	stat3	amount3
+string	string	string	int	float	string	float	string	float	string	float
+hollow_points	Hollow Points	common	5	1.0	damage_mult	0.08	-	0	-	0
+feather_trigger	Feather Trigger	common	5	1.0	fire_rate_mult	0.06	-	0	-	0
+road_scope	Road Scope	common	4	0.8	range_mult	0.12	-	0	-	0
+grip_soles	Grip Soles	common	4	0.8	move_speed_mult	0.08	-	0	-	0
+tin_plate	Tin Plate	common	5	0.8	armor_add	3	-	0	-	0
+ration_pack	Ration Pack	common	6	1.0	max_hp_add	1	-	0	-	0
+bolt_bag	Bolt Bag	common	5	1.0	salvage_mult	0.15	-	0	-	0
+loyalty_card	Loyalty Card	common	4	1.0	shop_discount	0.05	-	0	-	0
+bent_coin	Bent Coin	common	5	0.8	luck	0.15	-	0	-	0
+field_manual	Field Manual	common	4	0.8	xp_mult	0.12	-	0	-	0
+magnet_glove	Magnet Glove	common	3	0.8	pickup_mult	0.4	-	0	-	0
+whetstone	Whetstone	common	5	1.0	crit_chance	0.04	-	0	-	0
+clean_bandage	Clean Bandage	common	4	1.0	regen	1	-	0	-	0
+heavy_barrel	Heavy Barrel	uncommon	3	1.0	damage_mult	0.3	fire_rate_mult	-0.1	-	0
+black_coffee	Black Coffee	uncommon	3	1.0	fire_rate_mult	0.15	range_mult	-0.1	-	0
+hair_scope	Hair-Thin Scope	uncommon	3	1.0	crit_chance	0.12	max_hp_add	-1	-	0
+spiked_vest	Spiked Vest	uncommon	4	1.0	thorns	2	armor_add	2	-	0
+leech_rounds	Leech Rounds	uncommon	4	1.0	lifesteal	0.03	damage_mult	-0.04	-	0
+smoke_canister	Smoke Canister	uncommon	5	1.0	dodge	0.06	-	0	-	0
+blast_caps	Blast Caps	uncommon	3	1.0	splash_mult	0.25	-	0	-	0
+savings_tin	Savings Tin	uncommon	3	1.0	interest	0.1	-	0	-	0
+hagglers_tongue	Haggler's Tongue	uncommon	2	1.0	shop_discount	0.15	luck	-0.1	-	0
+close_shave	Close Shave	uncommon	3	1.0	graze_scrap	2	dodge	0.03	-	0
+road_medic	Road Medic	uncommon	3	1.0	heal_on_stop	2	-	0	-	0
+tungsten_tips	Tungsten Tips	uncommon	3	1.0	crit_mult_add	0.5	-	0	-	0
+loudhailer	Loudhailer	uncommon	3	1.0	wave_add	1	salvage_mult	0.2	xp_mult	0.1
+racing_flats	Racing Flats	uncommon	2	1.0	move_speed_mult	0.25	max_hp_add	-1	-	0
+volatile_mix	Volatile Mix	rare	3	1.0	volatile	0.12	-	0	-	0
+adrenal_pump	Adrenal Pump	rare	2	1.0	low_hp_fire_rate	0.06	-	0	-	0
+road_rage	Road Rage	rare	3	1.0	combo_damage	0.05	-	0	-	0
+misers_ledger	Miser's Ledger	rare	3	1.0	scrap_damage	0.06	-	0	-	0
+tungsten_core	Tungsten Core	rare	2	1.0	pierce_add	1	damage_mult	-0.05	-	0
+marked_deck	Marked Deck	rare	2	1.0	reroll_free	1	luck	0.1	-	0
+service_contract	Service Contract	rare	2	1.0	tower_per_boss	1	tower_duration_mult	0.25	-	0
+extended_belt	Extended Belt	rare	3	1.0	fire_rate_mult	0.12	damage_mult	0.06	-	0
+bait_crate	Bait Crate	rare	2	1.0	wave_add	2	xp_mult	0.2	salvage_mult	0.3
+overpressure_valve	Overpressure Valve	rare	2	1.0	bullet_speed_mult	0.2	range_mult	0.15	-	0
+second_wind	Second Wind	legendary	2	1.0	revive	1	-	0	-	0
+shoulder_rig	Shoulder Rig	legendary	1	1.2	gun_slots_add	1	-	0	-	0
+twin_chambers	Twin Chambers	legendary	1	1.2	extra_bullets	1	fire_rate_mult	-0.15	-	0
+glass_heart	Glass Heart	legendary	1	1.0	damage_mult	0.5	max_hp_add	-3	-	0
+bulldozer_blade	Bulldozer Blade	legendary	1	1.0	thorns	6	armor_add	8	move_speed_mult	-0.1
+gilded_barrel	Gilded Barrel	legendary	1	1.0	scrap_damage	0.1	salvage_mult	0.3	-	0
+lucky_seven	Lucky Seven	legendary	1	1.0	luck	0.7	crit_chance	0.07	-	0

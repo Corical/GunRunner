@@ -1,0 +1,18 @@
+#schema 1
+# Runners (27 Dec 2026, Pit Stop update): who you play. Each bends the run with a strong plus and a strong
+# minus. Names and numbers are GunRunner's own, first guesses. start_gun: a weapons.tsv id. scrap: scrap
+# in the pocket at the start. stat1..4 / amount1..4: Rules.PERK_STATS names added once at the start
+# ('-' and 0 = unused). unlock_stat: '-' = open from the first run, else a key of the saved profile
+# (scripts/meta/profile.gd) that must reach unlock_amount.
+id	name	tagline	start_gun	scrap	stat1	amount1	stat2	amount2	stat3	amount3	stat4	amount4	unlock_stat	unlock_amount
+string	string	string	string	int	string	float	string	float	string	float	string	float	string	int
+rookie	Rookie	No tricks. No debts.	pistol	0	-	0	-	0	-	0	-	0	-	0
+bruiser	Bruiser	Takes it on the chin.	shotgun	0	max_hp_add	4	armor_add	3	move_speed_mult	-0.15	fire_rate_mult	-0.1	best_distance	1000
+scavenger	Scavenger	Everything is worth something.	pistol	0	salvage_mult	0.5	shop_discount	0.15	pickup_mult	0.5	damage_mult	-0.2	total_scrap	400
+daredevil	Daredevil	Closer. Closer.	smg	0	damage_mult	0.35	dodge	0.2	graze_scrap	3	max_hp_add	-3	best_bosses	3
+gunsmith	Gunsmith	Room for one more.	pistol	0	gun_slots_add	1	fire_rate_mult	-0.2	-	0	-	0	total_evolutions	1
+lone_barrel	Lone Barrel	One gun. Done right.	pistol	0	gun_slots_add	-2	damage_mult	1.0	fire_rate_mult	0.25	-	0	best_gun_level	5
+engineer	Engineer	Let the towers do the work.	pistol	0	tower_per_boss	1	tower_duration_mult	1.0	damage_mult	-0.2	-	0	total_towers	10
+high_roller	High Roller	The shop always blinks first.	pistol	40	luck	0.5	reroll_free	1	max_hp_add	-2	-	0	total_items	15
+bombardier	Bombardier	Loud is a plan.	grenade	0	splash_mult	0.4	volatile	0.1	range_mult	-0.25	-	0	total_kills	2000
+miser	Miser	Spends nothing. Hits harder for it.	pistol	0	scrap_damage	0.08	interest	0.15	shop_discount	-0.25	-	0	best_scrap_held	300

@@ -9,7 +9,9 @@ const K = Events.Kind
 
 const HANDLED := [K.FIRED, K.ENEMY_HIT, K.ENEMY_KILLED, K.PLAYER_HURT, K.ICE_HIT, K.ICE_SHATTERED, K.PICKUP,
 	K.BOSS_STARTED, K.BOSS_HIT, K.BOSS_CONTACT, K.BOSS_DEFEATED, K.GAME_OVER, K.LEVEL_UP, K.PERK_TAKEN, K.EXPLOSION, K.CRIT,
-	K.TRAP_HIT, K.TRAP_DESTROYED, K.TRAP_TRIGGERED, K.UPGRADE_LOST, K.BOSS_SUMMONED, K.BOSS_SHOT, K.CHAIN_ARC, K.LOOT_OFFERED, K.SHIELD_HIT, K.ENEMY_HEALED]
+	K.TRAP_HIT, K.TRAP_DESTROYED, K.TRAP_TRIGGERED, K.UPGRADE_LOST, K.BOSS_SUMMONED, K.BOSS_SHOT, K.CHAIN_ARC, K.LOOT_OFFERED, K.SHIELD_HIT, K.ENEMY_HEALED,
+	K.SCRAP_COLLECTED, K.SHOP_OPENED, K.SHOP_REROLLED, K.ITEM_BOUGHT, K.SHOP_CLOSED, K.DODGED, K.REVIVED,
+	K.NEAR_MISS]
 
 const RATE := 22050
 const VOICES := 14
@@ -24,8 +26,13 @@ var _last_ms := {}  ## sound name -> last time it started (ms)
 var PROTECTED := {}  ## clips a new sound must not cut off (filled in _ready)
 ## Minimum ms between two starts of the same sound; shot_* default 40. Values are ours, by ear.
 const SAMPLE_DIR := "res://assets/sfx/"
-const MIN_GAP_MS := {"hit": 35, "kill": 45, "ice_crack": 60, "crit": 70, "explode": 80, "trap": 200, "trap_break": 80, "zap": 60}
+const MIN_GAP_MS := {"hit": 35, "kill": 45, "ice_crack": 60, "crit": 70, "explode": 80, "trap": 200, "trap_break": 80, "zap": 60,
+	"scrap": 60, "dodge": 150, "near_miss": 150, "reroll": 60, "buy": 60}
+## Scrap picked up in a row climbs a major scale, one step per clink, and starts again after a pause.
+const SCRAP_STEPS := [0, 2, 4, 5, 7, 9, 11, 12]  ## semitones above the first clink
+const SCRAP_RESET_MS := 1000
 var _rng := RandomNumberGenerator.new()
+var _scrap_step := 0
 
 
 func _ready() -> void:
@@ -68,13 +75,24 @@ func _ready() -> void:
 	_clips["crit"] = _mix(_sweep(2600.0, 700.0, 0.07, 0.3, "saw"), _noise(0.05, 0.2))
 	_clips["trap"] = _mix(_sweep(420.0, 110.0, 0.35, 0.45, "saw"), _sweep(300.0, 80.0, 0.35, 0.25, "square"))
 	_clips["trap_break"] = _mix(_sweep(500.0, 120.0, 0.12, 0.3, "square"), _noise(0.1, 0.25))
+	# Scrap and the pit stop: small metal for scrap, a two-part ring for paying, rising to open and falling to close.
+	_clips["scrap"] = _mix(_sweep(1240.0, 1180.0, 0.09, 0.2, "sine"), _sweep(3370.0, 3290.0, 0.05, 0.08, "sine"))
+	_clips["shop_open"] = _tone([294.0, 440.0, 587.0, 880.0], 0.09, 0.3, "triangle")
+	_clips["shop_close"] = _tone([587.0, 440.0, 294.0], 0.08, 0.28, "triangle")
+	_clips["buy"] = _mix(_tone([880.0, 1320.0], 0.09, 0.26, "sine"), _noise(0.03, 0.12))
+	_clips["reroll"] = _tone([620.0, 480.0, 710.0, 540.0, 830.0], 0.032, 0.24, "triangle")
+	_clips["payout"] = _mix(_tone([1240.0, 1560.0, 1860.0], 0.1, 0.24, "sine"), _tone([3370.0, 4240.0, 5055.0], 0.1, 0.08, "sine"))
+	# A dodge is soft and falls; a near miss is a short, thin whip that rises.
+	_clips["dodge"] = _mix(_sweep(900.0, 260.0, 0.16, 0.2, "sine"), _noise(0.12, 0.08))
+	_clips["near_miss"] = _mix(_sweep(700.0, 4200.0, 0.075, 0.14, "saw"), _noise(0.05, 0.08))
+	_clips["revive"] = _mix(_sweep(90.0, 420.0, 0.6, 0.35, "triangle"), _tone([330.0, 494.0, 659.0, 988.0, 1319.0], 0.12, 0.26, "sine"))
 	# Recorded sound wins where one exists (16 Oct, Corne: "the sounds for the guns firing does not make any
 	# sense"): assets/sfx/<clip>.ogg, cut by tools/cut_sfx.py from CC0 recordings (assets/sfx/LICENSE.txt).
 	for name in _clips.keys():
 		var path: String = SAMPLE_DIR + name + ".ogg"
 		if ResourceLoader.exists(path):
 			_clips[name] = load(path)
-	for long_clip in ["explode", "level", "boss", "game_over", "trap"]:
+	for long_clip in ["explode", "level", "boss", "game_over", "trap", "shop_open", "revive", "payout"]:
 		PROTECTED[_clips[long_clip]] = true
 	for i in VOICES:
 		var p := AudioStreamPlayer.new()
@@ -100,8 +118,11 @@ func handle(events: Array) -> void:
 	if muted:
 		return
 	var played := {}
+	var boss := {}  ## the BOSS_DEFEATED of this batch: scrap paid at its exact place is the boss's pay
 	for ev in events:
 		var name := ""
+		if ev["kind"] == K.BOSS_DEFEATED:
+			boss = ev
 		match ev["kind"]:
 			K.FIRED:
 				name = "shot_" + String(ev["weapon"])
@@ -143,6 +164,22 @@ func handle(events: Array) -> void:
 				name = "shot_rocket"
 			K.GAME_OVER:
 				name = "game_over"
+			K.SCRAP_COLLECTED:
+				name = "payout" if not boss.is_empty() and ev["x"] == boss["x"] and ev["z"] == boss["z"] else "scrap"
+			K.SHOP_OPENED:
+				name = "shop_open"
+			K.SHOP_REROLLED:
+				name = "reroll"
+			K.ITEM_BOUGHT:
+				name = "buy"
+			K.SHOP_CLOSED:
+				name = "shop_close"
+			K.DODGED:
+				name = "dodge"
+			K.NEAR_MISS:
+				name = "near_miss"
+			K.REVIVED:
+				name = "revive"
 		if name == "" or not _clips.has(name):
 			continue
 		if played.get(name, 0) >= PER_FRAME.get(name, 1):
@@ -152,12 +189,18 @@ func handle(events: Array) -> void:
 		var gap: int = MIN_GAP_MS.get(name, 40 if name.begins_with("shot_") else 0)
 		if gap > 0 and now - int(_last_ms.get(name, -100000)) < gap:
 			continue
+		var pitch := 1.0
+		if name == "scrap":
+			var in_a_row := now - int(_last_ms.get(name, -100000)) < SCRAP_RESET_MS
+			_scrap_step = mini(_scrap_step + 1, SCRAP_STEPS.size() - 1) if in_a_row else 0
+			pitch = pow(2.0, float(SCRAP_STEPS[_scrap_step]) / 12.0)
 		_last_ms[name] = now
 		played[name] = played.get(name, 0) + 1
 		var p := _voice()
 		if p == null:
 			continue
 		p.stream = _clips[name]
+		p.pitch_scale = pitch
 		p.play()
 
 

@@ -1,0 +1,11 @@
+#schema 1
+# Shop tiers, lowest first (27 Dec 2026, Pit Stop update). price: scrap at the first pit stop, before
+# tuning shop_price_growth and an item's own price_mult. Chance of a tier at pit stop w (w = bosses beaten):
+# its weight is 0 before first_wave, else min(weight_max, weight + weight_per_wave x (w - first_wave)).
+# Luck multiplies every weight except the first row's by (1 + luck).
+id	name	color	price	weight	weight_per_wave	weight_max	first_wave
+string	string	string	int	int	int	int	int
+common	Common	#D1D5DB	25	100	0	100	1
+uncommon	Uncommon	#60A5FA	50	25	8	80	1
+rare	Rare	#C084FC	90	6	6	50	2
+legendary	Legendary	#F59E0B	150	2	3	25	4

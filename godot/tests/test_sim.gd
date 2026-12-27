@@ -43,6 +43,11 @@ func _quiet(tweak := {}, seed_value := 1) -> Sim:
 	return s
 
 
+## A pick the waiting game always takes, so no loop stands still: leaves a pit stop, else card number `n` of those open.
+func _answer(s: Sim, n := 0) -> int:
+	return Sim.PICK_LEAVE if s.shop_open else n % maxi(1, s.choices.size())
+
+
 func _place(s: Sim, type_id: String, x: float, z: float):
 	var e = s.enemies._inactive()
 	assert(e != null, "enemy pool full in test")
@@ -303,7 +308,10 @@ func test_boss_cannot_be_dodged_forever_from_the_road_edge() -> void:
 	s.player.max_hp = 1000000
 	s.enemies.pause_spawning()
 	s._start_boss()
-	var ev := _run(s, 60 * 120, {"move": 1.0, "pick": 0})  # pick: take the first boss-loot card
+	var ev: Array[Dictionary] = []
+	for i in 60 * 120:
+		s.step({"move": 1.0, "pick": _answer(s)})
+		ev.append_array(s.events)
 	ok(s.player.x > 6.9, "player held at the right edge")
 	var defeated := _of(ev, K.BOSS_DEFEATED)
 	ok(defeated.size() >= 1 and defeated[0]["wave"] == 1, "pistol from the edge kills wave 1 within 2 minutes: %s" % [defeated])
@@ -631,29 +639,41 @@ func test_weapon_swap_resets_fire_timer() -> void:
 	eq(s.player.fire_timer, 0.0)
 
 
-func test_fire_rate_matches_the_computed_step_table() -> void:
-	# Steps between shots at 60 Hz, computed independently in Python for the rates in weapons.tsv.
-	var expected := {
-		"pistol": 20, "smg": 10, "shotgun": 31, "laser": 9, "rocket": 40,
-		"minigun": 5, "railgun": 75, "flamethrower": 8, "grenade": 50,
-	}
-	var buffed := {"laser": 6, "flamethrower": 5, "pistol": 14, "minigun": 3}
-	for w in expected:
-		eq(_steps_per_shot(w, false), expected[w], w)
-	for w in buffed:
-		eq(_steps_per_shot(w, true), buffed[w], w + " with speed buff")
-
-
-func _steps_per_shot(weapon_id: String, buffed: bool) -> int:
+## Steps are 1/60 s, so the timer has to keep what it ran past the interval: reset to 0, a minigun with +6% fired
+## exactly as often as one without.
+func test_every_gun_fires_at_its_table_rate_and_every_percent_counts() -> void:
 	var s := _quiet()
-	s.player.set_weapon(weapon_id)
-	if buffed:
-		s.player.start_speed_buff(100.0)
-	for n in range(1, 200):
-		s.player.update_timers(Sim.STEP)
-		if s.player.try_fire():
-			return n
-	return -1
+	var rules := s.rules
+	for id: String in rules.weapons:
+		var rate: float = rules.weapons[id]["fire_rate"]
+		for bonus: float in [0.0, 0.06, -0.08]:
+			for buffed: bool in [false, true]:
+				var want: float = rate * (1.0 + bonus) * (rules.t("speed_buff_rate_mult") if buffed else 1.0) * 30.0
+				var shots := _shots_in(s, id, 1800, bonus, buffed)
+				ok(absf(shots - want) <= 1.0, "%s, %+d%%, buffed %s: %d shots in 30 s, want %.1f" % [id, roundi(bonus * 100.0), buffed, shots, want])
+
+
+## A gun that waited (a card, a boss far away) fires once, it does not make up for the shots it missed.
+func test_a_gun_that_waited_does_not_fire_a_burst() -> void:
+	var p := _quiet().player
+	p.fire_timer = 1000.0
+	var shots := 0
+	for i in 15:
+		p.update_timers(Sim.STEP)
+		shots += 1 if p.try_fire() else 0
+	eq(shots, 1, "a pistol in a quarter of a second")
+
+
+func _shots_in(s: Sim, weapon_id: String, steps: int, bonus: float, buffed: bool) -> int:
+	var p := s.player
+	p.set_weapon(weapon_id)
+	p.mods["fire_rate_mult"] = bonus
+	p.speed_timer = 1000.0 if buffed else 0.0
+	var shots := 0
+	for i in steps:
+		p.update_timers(Sim.STEP)
+		shots += 1 if p.try_fire() else 0
+	return shots
 
 
 func test_frenzy_doubles_shot_damage() -> void:
@@ -1006,13 +1026,14 @@ func test_reward_roll_matches_weights() -> void:
 
 
 func test_upgrade_rate_per_second_and_none_during_boss() -> void:
-	var s := _quiet({"upgrade_spawn_per_second": 0.48, "upgrade_pool": 400, "upgrade_pair_chance": 0, "drop_min_gap": 0})
-	var spawned := _of(_run(s, 36000), K.UPGRADE_SPAWNED).size()
-	ok(spawned >= 230 and spawned <= 346, "10 sim-minutes: %d spawns, expect 288 +- 58" % spawned)
+	# Four times the rate for a quarter of the time: the same number of drops to count, in a quarter of the steps.
+	var s := _quiet({"upgrade_spawn_per_second": 1.92, "upgrade_pool": 150, "upgrade_pair_chance": 0, "drop_min_gap": 0})
+	var spawned := _of(_run(s, 9000), K.UPGRADE_SPAWNED).size()
+	ok(spawned >= 230 and spawned <= 346, "150 s: %d spawns, expect 288 +- 58" % spawned)
 	# All pairs: the same drop rate (one reward per drop), so exactly twice the pickups on the road.
-	var p := _quiet({"upgrade_spawn_per_second": 0.48, "upgrade_pool": 400, "upgrade_pair_chance": 1, "drop_min_gap": 0})
-	var halves := _of(_run(p, 36000), K.UPGRADE_SPAWNED)
-	ok(halves.size() >= 460 and halves.size() <= 692, "10 sim-minutes of pairs: %d halves, expect 576 +- 116" % halves.size())
+	var p := _quiet({"upgrade_spawn_per_second": 1.92, "upgrade_pool": 150, "upgrade_pair_chance": 1, "drop_min_gap": 0})
+	var halves := _of(_run(p, 9000), K.UPGRADE_SPAWNED)
+	ok(halves.size() >= 460 and halves.size() <= 692, "150 s of pairs: %d halves, expect 576 +- 116" % halves.size())
 	eq(halves.size() % 2, 0, "pickups only ever come in twos")
 
 	var b := _quiet({"upgrade_spawn_per_second": 0.48, "boss.steer": 0.0})
@@ -1664,7 +1685,7 @@ func test_gun_pair_is_the_first_drop_and_wears_thin_ice() -> void:
 		var first: Array = []
 		var later_ice: Array = []
 		for i in 60 * 40:  # drop spacing allows ~4 drops per 20 s; traps can take all four (seed 13)
-			s.step({"pick": 0})  # a level-up would otherwise stop the clock
+			s.step({"pick": _answer(s)})  # a level-up or a pit stop would otherwise stop the clock
 			for e in s.events:
 				if e["kind"] == K.TRAP_SPAWNED and first.size() < 2:
 					first.append("trap")
@@ -1675,6 +1696,8 @@ func test_gun_pair_is_the_first_drop_and_wears_thin_ice() -> void:
 						eq(u.ice_hp, int(s.rules.t("first_weapon_ice_hp")), "seed %d: gun pair ice" % seed_value)
 					else:
 						later_ice.append(u.ice_hp)
+			if later_ice.size() >= 2:
+				break  # seen what there is to see
 		eq(first.size(), 2, "seed %d: %s" % [seed_value, first])
 		for id in first:
 			ok(s.rules.weapons.has(id), "seed %d: first drops %s must both be guns" % [seed_value, first])
@@ -1870,8 +1893,8 @@ func test_pair_halves_weave_in_step() -> void:
 
 # ---------- determinism and structure ----------
 
-func _input_for(tick: int) -> Dictionary:
-	return {"move": sin(tick * 0.013) * 1.3, "pick": tick % 3}  # pick only read while a level-up is open
+func _input_for(s: Sim) -> Dictionary:
+	return {"move": sin(s.tick * 0.013) * 1.3, "pick": _answer(s, s.tick)}  # pick only read while the game waits
 
 
 func test_same_seed_same_state_every_step() -> void:
@@ -1880,8 +1903,8 @@ func test_same_seed_same_state_every_step() -> void:
 	a.player.hp = 1000000
 	b.player.hp = 1000000
 	for t in 3600:
-		a.step(_input_for(a.tick))
-		b.step(_input_for(b.tick))
+		a.step(_input_for(a))
+		b.step(_input_for(b))
 		if a.state_hash() != b.state_hash():
 			fail("diverged at tick %d" % a.tick)
 			return
@@ -1889,7 +1912,7 @@ func test_same_seed_same_state_every_step() -> void:
 	var c := _sim(43)
 	c.player.hp = 1000000
 	for t in 3600:
-		c.step(_input_for(c.tick))
+		c.step(_input_for(c))
 	ok(c.state_hash() != a.state_hash(), "different seed, different game")
 
 
@@ -1903,7 +1926,7 @@ func test_frame_rate_does_not_change_the_game() -> void:
 			var n := clock.advance(1.0 / fps)
 			for i in n:
 				if s.tick < 1800:
-					s.step(_input_for(s.tick))
+					s.step(_input_for(s))
 		hashes[fps] = s.state_hash()
 	eq(hashes[30.0], hashes[60.0], "30 vs 60 fps")
 	eq(hashes[144.0], hashes[60.0], "144 vs 60 fps")

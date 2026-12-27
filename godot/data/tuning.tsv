@@ -121,3 +121,31 @@ curse_max_hp	2	ours: the price of the cursed boss-loot card (every gun +1 level)
 enemy_hp_growth_per_100m	1.015	ours: past escalation_start enemy and boss hp also x this per whole 100 m (x1.16/km); the 18 km run held dps/hp at ~10 all the way
 enemy_damage_every_tiers	3	ours: enemy touches and bomber blasts hurt +1 per this many escalation tiers (they were 1 and 2 forever)
 armor_max	15	ours: armour never goes above this (the 18 km run banked 61; Plating stacks to 99)
+scrap_pool	40	ours: scrap drops on the road at once; with every slot busy a new drop joins the nearest one, so none is lost
+scrap_per_score	0.1	ours: scrap a kill leaves = its score x this, rounded up (runner 1, tank 3, splitter 4; elites double)
+scrap_dx	1.6	ours: sideways reach that banks a drop (Magnet widens it); narrower than a pickup (2.0) so you steer for it
+scrap_dz	2.0	ours: reach along the road that banks a drop
+scrap_pull_range	4.0	ours: a drop this close sideways slides toward you (Magnet widens it)
+scrap_pull_ahead	14	ours: and only when it is this close ahead
+scrap_pull_speed	6	ours: metres per second it slides
+boss_scrap_base	15	ours: scrap a boss pays straight into the pocket
+boss_scrap_per_wave	10	ours: plus this per boss number
+shop_slots	4	ours: offers at a pit stop (at most 8: picks 8 and 9 are reroll and leave)
+shop_gun_chance	0.2	ours: chance an offer is a gun (a level for one you hold, or a new one)
+shop_gun_price	45	ours: scrap for a gun offer at the first pit stop
+shop_price_growth	0.12	ours: every price x (1 + this x (pit stop number - 1)); income grows with the waves
+shop_reroll_base	4	ours: scrap for the first paid reroll of a stop, before price growth
+shop_reroll_step	4	ours: each further reroll at the same stop costs this much more
+shop_discount_max	0.5	ours: discounts never add up to more than this
+dodge_max	0.6	ours: dodge chance never above this
+interest_max	40	ours: most scrap interest pays at one pit stop
+combo_damage_cap	50	ours: combo counted for Road Rage, at most
+scrap_damage_cap	500	ours: scrap counted for Miser's Ledger, at most
+thorns_radius	4	ours: metres around you that thorns reach when an enemy touches you
+volatile_radius	3	ours: metres a volatile kill's blast reaches
+volatile_share	0.5	ours: the blast does this share of the dead enemy's full hp, rounded up
+revive_seconds	1.5	ours: nothing can hurt you for this long after a second wind
+near_miss_width	1.3	ours: an enemy that passes this close beside your reach without touching is a near miss
+near_miss_score	25	ours: score for a near miss, times the combo like a kill
+shop_gun_level_price	30	ours: scrap for one more level of a gun you hold, at the first pit stop (a level is worth less than a new gun)
+range_floor	16	ours: a price in range never takes a gun below this many metres (or below its own range): a holding boss stays in reach

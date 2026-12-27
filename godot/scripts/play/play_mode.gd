@@ -25,8 +25,20 @@ const DeviceHaptics = preload("res://scripts/adapters/device_haptics.gd")
 const MusicPlayer = preload("res://scripts/audio/music_player.gd")
 const RunRecorder = preload("res://scripts/stats/run_recorder.gd")
 const LevelUpUi = preload("res://scripts/ui/level_up_ui.gd")
+const ShopUi = preload("res://scripts/ui/shop_ui.gd")
+const DropsView = preload("res://scripts/view/drops_view.gd")
+const Profile = preload("res://scripts/meta/profile.gd")
+const ConfigProfile = preload("res://scripts/adapters/config_profile.gd")
 
 enum State { MENU, PLAYING, PAUSED, OVER }
+
+## Starts that are not a played run (a bot, a debug start, a measurement): the saved profile is read but never
+## written, so a look run cannot unlock a runner or count as his best. --profile=<file> names a throwaway
+## profile instead, and that one is written.
+const NOT_A_RUN_FLAGS := ["bot", "boss", "weapon", "tower", "demo-fx", "run-seconds", "shots", "runner", "speed", "autostart"]
+## Seconds a tap is ignored after the game starts waiting for a different kind of pick (card, then pit stop):
+## a late second tap on a loot card must not buy what appears under the finger.
+const PICK_LOCK := 0.3
 
 var state := State.MENU
 
@@ -49,6 +61,15 @@ var _presenters: Array = []  ## juice, sfx, haptics, hud, music - all have handl
 var _frame_events: Array = []
 var _recorder: RunRecorder
 var _level_ui: CanvasLayer
+var _shop_ui: CanvasLayer
+var _drops_view: Node3D
+var _profile_store: Object
+var _profile := {}
+var _profile_frozen := false  ## a start that is not a played run: the profile is never written
+var _run_banked := true       ## this run is already in the profile (or there is no run yet)
+var _debug_runner := ""       ## --runner=bruiser: start as that runner, unlocked or not
+var _waiting_kind := ""       ## "", "level", "loot" or "shop": what the sim waited for last frame
+var _pick_lock := 0.0         ## seconds taps are still ignored (PICK_LOCK)
 var _pending_pick := -1  ## card tapped this frame; sent once with the next step's input
 var _data_fingerprint := 0
 var _seed_base := 0
@@ -80,8 +101,18 @@ func start(rules: Rules, logger: GLog, args: Dictionary) -> void:
 	_debug_weapon = str(args.get("weapon", ""))
 	_debug_tower = str(args.get("tower", ""))
 	_debug_boss = str(args.get("boss", ""))
+	_debug_runner = str(args.get("runner", ""))
+	if _debug_runner != "" and not rules.character_by_id.has(_debug_runner):
+		_logger.error("play", "unknown_runner", {"runner": _debug_runner})
+		_debug_runner = ""
 	_demo_fx = args.has("demo-fx")
+	_profile_store = ConfigProfile.new(logger, str(args["profile"])) if args.has("profile") else ConfigProfile.new(logger)
+	_profile = _profile_store.load_profile()
+	for flag in NOT_A_RUN_FLAGS:
+		_profile_frozen = _profile_frozen or (args.has(flag) and not args.has("profile"))
 	_controls = BotControls.new() if args.has("bot") else HumanControls.new()
+	if args.has("bot"):
+		_controls.configure(args)
 	_settings_store = ConfigSettings.new()
 	_settings = _settings_store.load_settings()
 	_clock.set_speed(_settings["speed"])
@@ -116,6 +147,10 @@ func start(rules: Rules, logger: GLog, args: Dictionary) -> void:
 	_actors = Actors.new()
 	add_child(_actors)
 	_actors.setup(catalog, _sim)
+	_drops_view = DropsView.new()
+	add_child(_drops_view)
+	_drops_view.setup(rules)
+	_drops_view.bind(_sim)
 	_logger.info("perf", "prewarm", {"ms": _actors.prewarm_ms, "nodes": Performance.get_monitor(Performance.OBJECT_NODE_COUNT)})
 	_juice = Juice.new()
 	add_child(_juice)
@@ -154,14 +189,21 @@ func start(rules: Rules, logger: GLog, args: Dictionary) -> void:
 	_menus.pause_pressed.connect(_pause)
 	_menus.settings_changed.connect(_on_settings)
 	_menus.set_music_options(_music.moods(), _music.tracks)
+	_menus.set_profile(_profile, _profile_store.refused)
 	_level_ui = LevelUpUi.new()
 	add_child(_level_ui)
 	_level_ui.build(rules)
-	_level_ui.picked.connect(func(i: int): _pending_pick = i)
+	_level_ui.picked.connect(_on_pick)
+	_shop_ui = ShopUi.new()
+	add_child(_shop_ui)
+	_shop_ui.build(rules)
+	_shop_ui.picked.connect(_on_pick)
 
 	_logger.info("play", "ready", {
 		"controls": _controls.name(), "saved_speed": _settings["speed"], "speed": _clock.speed,
 		"spawn_interval": _settings["spawn_interval"], "settings_file": ProjectSettings.globalize_path(_settings_store.path),
+		"profile_file": ProjectSettings.globalize_path(_profile_store.path), "profile_refused": _profile_store.refused,
+		"profile_frozen": _profile_frozen, "runs": _profile.get("runs", 0),
 	})
 	if args.has("open-settings"):  # debug: screenshot the Settings panel
 		_menus._toggle(_menus._settings_panel)
@@ -179,19 +221,55 @@ static func _ensure_bus(bus_name: String) -> void:
 	AudioServer.set_bus_send(i, "Master")
 
 
+## The runner of the next run: the debug flag's, else the one chosen on the start screen (always an open one).
+func _runner() -> String:
+	if _debug_runner != "":
+		return _debug_runner
+	return _menus.selected_runner() if _menus != null else Rules.DEFAULT_CHARACTER
+
+
 func _new_sim() -> Sim:
-	var s := Sim.new(_rules, _seed_base + _games, _logger)
+	var s := Sim.new(_rules, _seed_base + _games, _logger, {"character": _runner()})
 	if _settings.get("spawn_interval", 0.0) > 0.0:
 		s.enemies.set_manual_interval(_settings["spawn_interval"])
 	return s
 
 
+## A tap on a card, an offer or a shop button. Ignored for PICK_LOCK seconds after the kind of waiting changed.
+func _on_pick(i: int) -> void:
+	if _pick_lock <= 0.0:
+		_pending_pick = i
+
+
+## Puts the run into the saved profile, once: at game over, at a restart in the middle of a run, and when the
+## window closes. Returns the ids of the runners it opened.
+func _bank_run() -> PackedStringArray:
+	var opened := PackedStringArray()
+	if _run_banked or _sim == null:
+		return opened
+	_run_banked = true
+	var before := _profile
+	_profile = Profile.apply_run(before, _sim.run_summary(), _rules.characters)
+	opened = Profile.newly_unlocked(before, _profile, _rules.characters)
+	_logger.info("play", "run_banked", {"runner": _sim.character, "distance": int(_sim.distance), "opened": ",".join(opened),
+		"saved": not _profile_frozen, "runs": _profile.get("runs", 0)})
+	if not _profile_frozen:
+		_profile_store.save_profile(_profile)
+	return opened
+
+
 func _start_game() -> void:
 	if _recorder != null and _sim != null:
 		_recorder.finish(_sim)  # restart mid-run: close the previous recording properly
+	_bank_run()  # a run left in the middle still counts
+	_menus.set_profile(_profile, _profile_store.refused)
 	_sim = _new_sim()
+	_run_banked = false
+	_waiting_kind = ""
+	_pending_pick = -1
 	var run_seed := _seed_base + _games
-	_recorder = RunRecorder.new("user://runs/run-%d.jsonl" % run_seed, run_seed, _data_fingerprint, float(_settings.get("spawn_interval", 0.0)))
+	_recorder = RunRecorder.new("user://runs/run-%d.jsonl" % run_seed, run_seed, _data_fingerprint,
+		float(_settings.get("spawn_interval", 0.0)), _sim.character)
 	if _debug_weapon != "" and _rules.weapons.has(_debug_weapon):
 		_sim.player.set_weapon(_debug_weapon)
 		_recorder.start_weapon(_debug_weapon)
@@ -206,6 +284,7 @@ func _start_game() -> void:
 	_games += 1
 	_clock.reset()
 	_actors.bind(_sim)
+	_drops_view.bind(_sim)
 	_juice.reset()
 	_music.set_boss(false)
 	_menus.show_playing()
@@ -219,7 +298,7 @@ func _pause() -> void:
 		return
 	state = State.PAUSED
 	_clock.paused = true
-	_menus.show_pause()
+	_menus.show_pause(_sim)
 	_logger.info("play", "paused", {"tick": _sim.tick})
 
 
@@ -236,7 +315,8 @@ func _game_over() -> void:
 	state = State.OVER
 	if _recorder != null:
 		_recorder.finish(_sim)
-	_menus.show_game_over(UiKit.thousands(_sim.score), int(_sim.distance), _sim.kills)
+	var opened := _bank_run()
+	_menus.show_game_over(_sim.run_summary(), opened, _profile)
 
 
 func _on_settings(settings: Dictionary, source: String) -> void:
@@ -260,15 +340,17 @@ func _on_settings(settings: Dictionary, source: String) -> void:
 
 func _process(delta: float) -> void:
 	_telemetry(delta)
+	_pick_lock = maxf(0.0, _pick_lock - delta)
 	if state == State.PLAYING:
 		var steps := _clock.advance(delta)
 		_tm_steps += steps
 		for i in steps:
+			_note_waiting()
 			var raw: Dictionary = _controls.read(_sim)
-			if _pending_pick >= 0 and not _sim.choices.is_empty():
+			if _pending_pick >= 0 and _sim.waiting():
 				raw["pick"] = _pending_pick
 				_pending_pick = -1
-			var inp: Dictionary = Sim.quantize_input(raw, not _sim.choices.is_empty())
+			var inp: Dictionary = Sim.quantize_input(raw, _sim.waiting())
 			_recorder.input(_sim.tick, inp)
 			_sim.step(inp)
 			_recorder.after_step(_sim)
@@ -284,18 +366,36 @@ func _process(delta: float) -> void:
 		p.handle(_frame_events)
 	_frame_events.clear()
 	# A level-up card stops the sim, so interpolating would make everything jitter behind it (Fable #10).
-	var alpha := _clock.alpha() if state == State.PLAYING and _sim.choices.is_empty() else 1.0
+	_note_waiting()
+	var alpha := _clock.alpha() if state == State.PLAYING and not _sim.waiting() else 1.0
 	_world.scroll(_sim.distance - (1.0 - alpha) * _rules.t("game_speed") * FrameClock.STEP)
 	_actors.sync(alpha, view_dt)
+	_drops_view.sync(alpha, view_dt)
 	_actors.flash(_juice.flash_requests, view_dt)
 	_world.follow(-lerpf(_sim.player.prev_x, _sim.player.x, alpha), view_dt)
 	# Game over keeps the last shake/fade running so the death reads; only a pause freezes effects.
 	_juice.update(delta if state != State.PAUSED else 0.0, _world.camera_base)
 	_hud.update(_sim, _clock.speed)
 	_hud.tick(delta)
+	# The pit stop is a full screen of its own: the score and gun pills behind it only clutter its head.
+	_hud.visible = not (_sim.shop_open and state == State.PLAYING)
 	if _demo_fx:
 		_hud.flash_hurt(0.6)
 	_level_ui.show_choices(_sim, state == State.PLAYING)
+	_shop_ui.show_shop(_sim, state == State.PLAYING)
+
+
+## What the sim waits for now. When that changes (a card comes up, the pit stop opens behind the last card), a
+## tap already under way is dropped and taps are ignored for PICK_LOCK seconds. The bot is not slowed: its
+## picks come through the controls, not through taps.
+func _note_waiting() -> void:
+	var kind := "shop" if _sim.shop_open else (_sim.choice_kind if not _sim.choices.is_empty() else "")
+	if kind == _waiting_kind:
+		return
+	_waiting_kind = kind
+	_pending_pick = -1
+	if kind != "":
+		_pick_lock = PICK_LOCK
 
 
 ## Android sends the app to the background (home button, call) or closes it without a game over: finish the
@@ -306,6 +406,8 @@ func _notification(what: int) -> void:
 			_recorder.flush()
 			if what != NOTIFICATION_APPLICATION_PAUSED:
 				_recorder.finish(_sim)
+				if state == State.PLAYING or state == State.PAUSED:
+					_bank_run()  # closing the window in the middle of a run: it still counts
 		if what == NOTIFICATION_APPLICATION_PAUSED and state == State.PLAYING:
 			_pause()
 
@@ -392,9 +494,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				_on_confirm()
 		KEY_ESCAPE:
 			_pause()
-		KEY_1, KEY_2, KEY_3:
-			if state == State.PLAYING and not _sim.choices.is_empty():
-				_pending_pick = key.physical_keycode - KEY_1
+		KEY_1, KEY_2, KEY_3, KEY_4:
+			if state == State.PLAYING and _sim.waiting():
+				_on_pick(key.physical_keycode - KEY_1)
+		KEY_R:
+			if state == State.PLAYING and _sim.shop_open:
+				_on_pick(Sim.PICK_REROLL)
 		KEY_M:
 			_sfx.set_muted(not _sfx.muted)
 			_logger.info("settings", "mute", {"muted": _sfx.muted})
@@ -413,3 +518,6 @@ func _on_confirm() -> void:
 			_start_game()
 		State.PAUSED:
 			_resume()
+		State.PLAYING:
+			if _sim.shop_open:
+				_on_pick(Sim.PICK_LEAVE)  # Enter: back on the road

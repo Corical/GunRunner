@@ -7,6 +7,13 @@ const Sim = preload("res://scripts/sim/sim.gd")
 const DODGE_AHEAD := 12.0
 const COLLECT_AHEAD := 30.0
 const AIM_AHEAD := 90.0
+const SCRAP_AHEAD := 14.0
+const SCRAP_SIDE := 4.0
+
+## Batch switches (balance runs compare them): steer over scrap; what to do in the pit stop:
+## "dearest" = buy the dearest offer it can pay for until none is left, "none" = leave at once.
+var collect_scrap := true
+var shop_policy := "dearest"
 
 
 func decide(s: Sim) -> float:
@@ -44,6 +51,18 @@ func decide(s: Sim) -> float:
 		if u.active and u.thawed and u.z - p.z > -1.0 and u.z - p.z < COLLECT_AHEAD:
 			return _toward(u.x, p.x)
 
+	# 3b. Scrap close ahead and nearly in our lane: drive over it (the nearest first). Far or wide scrap is
+	# left: chasing it costs the aim that makes the kills.
+	if collect_scrap:
+		var nearest = null
+		for d in s.drops.pool:
+			if not d.active or d.z - p.z < -1.0 or d.z - p.z > SCRAP_AHEAD or absf(d.x - p.x) > SCRAP_SIDE:
+				continue
+			if nearest == null or d.z < nearest.z:
+				nearest = d
+		if nearest != null:
+			return _toward(nearest.x, p.x)
+
 	# 4. Aim: ice first (it holds rewards), then the nearest enemy.
 	var target_x := p.x
 	var best := INF
@@ -76,6 +95,8 @@ const LOOT_PREFERENCE := ["evolve", "level", "gun", "perk", "heal", "curse"]
 
 
 func pick(s: Sim) -> int:
+	if s.shop_open:
+		return _shop_pick(s)
 	var best := 0
 	var best_rank := 999
 	for i in s.choices.size():
@@ -85,6 +106,32 @@ func pick(s: Sim) -> int:
 		if rank >= 0 and rank < best_rank:
 			best_rank = rank
 			best = i
+	return best
+
+
+## Pit stop, by shop_policy (SHOP_POLICIES):
+##   dearest  the dearest offer it can buy (the first on a tie), never a reroll
+##   cheapest the cheapest offer it can buy
+##   reroll   like dearest, and with nothing left to buy it rerolls while it can, at most twice a stop
+##   none     buys nothing
+## Nothing left to do = leave. Always answers, so a batch can never stand still in the stop.
+const SHOP_POLICIES := ["dearest", "cheapest", "reroll", "none"]
+
+
+func _shop_pick(s: Sim) -> int:
+	if shop_policy == "none":
+		return Sim.PICK_LEAVE
+	var best := Sim.PICK_LEAVE
+	var best_price := -1
+	for i in s.shop_offers.size():
+		var price := int(s.shop_offers[i]["price"])
+		if not s.can_buy(i):
+			continue
+		if best_price < 0 or (price < best_price if shop_policy == "cheapest" else price > best_price):
+			best_price = price
+			best = i
+	if best == Sim.PICK_LEAVE and shop_policy == "reroll" and s.shop_rerolls < 2 and s.can_reroll():
+		return Sim.PICK_REROLL
 	return best
 
 

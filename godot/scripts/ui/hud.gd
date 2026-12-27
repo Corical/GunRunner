@@ -7,6 +7,8 @@ const Sim = preload("res://scripts/sim/sim.gd")
 const UiKit = preload("res://scripts/ui/ui_kit.gd")
 
 var _score: Label
+var _scrap: Label
+var _scrap_shown := -1
 var _distance: Label
 var _weapon: Label
 var _combo: Label
@@ -32,13 +34,20 @@ func build(stand_in_art: bool) -> void:
 	add_child(root)
 	_build_vignette(root)
 
-	# Top-left: score, then distance (+ speed when not 1x). Menus put "Enemy Guide" below this block.
+	# Top-left: score and banked scrap, then distance (+ speed when not 1x). Menus put "Enemy Guide" below this block.
 	var top_left := VBoxContainer.new()
 	top_left.add_theme_constant_override("separation", 4)
 	root.add_child(top_left)
 	var score_pill := UiKit.pill(Color(0, 0, 0, 0.6))
-	score_pill.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
-	top_left.add_child(score_pill)
+	var score_row := HBoxContainer.new()
+	score_row.add_theme_constant_override("separation", 8)
+	top_left.add_child(score_row)
+	score_row.add_child(score_pill)
+	var scrap_pill := UiKit.pill(Color(0, 0, 0, 0.6))
+	score_row.add_child(scrap_pill)
+	_scrap = UiKit.label("SCRAP 0", 20, UiKit.SCRAP_COLOUR, true)
+	_scrap.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	scrap_pill.add_child(_scrap)
 	_score = UiKit.label("0", 26, Color.WHITE, true)
 	score_pill.add_child(_score)
 	var info_row := HBoxContainer.new()
@@ -162,6 +171,9 @@ func tick(dt: float) -> void:
 
 func update(s: Sim, speed := 1.0) -> void:
 	_score.text = UiKit.thousands(s.score)
+	if s.scrap != _scrap_shown:
+		_scrap_shown = s.scrap
+		_scrap.text = "SCRAP %s" % UiKit.thousands(s.scrap)
 	_distance.text = "%dm" % int(s.distance)
 	_speed.text = "SPEED %.1fx" % speed if absf(speed - 1.0) > 0.01 else ""
 	_level.text = "LV %d  %d/%d XP" % [s.level, s.xp, s.xp_needed(s.level)]
